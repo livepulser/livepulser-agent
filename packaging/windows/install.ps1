@@ -25,6 +25,21 @@ $KeyFile = Join-Path $DataDir 'api-key'
 $Exe = Join-Path $InstallDir 'livepulser-agent.exe'
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 
+# Creates the service. The service command line holds quoted paths, and Windows
+# PowerShell 5.1 doesn't escape quotes inside a native command's arguments, so passed
+# as one argument it reaches sc.exe split at the first space (sc.exe exits with 1639).
+# ProcessStartInfo.Arguments hands the command line to sc.exe exactly as written.
+function New-AgentService([string]$Name, [string]$Exe, [string]$Config, [string]$Account) {
+    $bin = "\`"$Exe\`" --service --config \`"$Config\`""
+    $psi = New-Object Diagnostics.ProcessStartInfo 'sc.exe', "create $Name binPath= `"$bin`" start= delayed-auto obj= `"$Account`" DisplayName= `"LivePulser Agent`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $p = [Diagnostics.Process]::Start($psi)
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0) { throw "sc.exe create failed ($($p.ExitCode)): $($out.Trim())" }
+}
+
 if ($MonitorId -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
     throw 'MonitorId must be the monitor UUID shown in the dashboard.'
 }
@@ -54,9 +69,7 @@ if (Get-Service $Service -ErrorAction SilentlyContinue) {
     Stop-Service $Service -ErrorAction SilentlyContinue
 } else {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $bin = "`"$Exe`" --service --config `"$Config`""
-    & sc.exe create $Service binPath= $bin start= delayed-auto obj= $Account DisplayName= 'LivePulser Agent' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed ($LASTEXITCODE)" }
+    New-AgentService $Service $Exe $Config $Account
     & sc.exe description $Service 'Reports server resource usage to LivePulser.' | Out-Null
     & sc.exe sidtype $Service unrestricted | Out-Null
     & sc.exe failure $Service reset= 86400 actions= restart/30000/restart/60000/restart/300000 | Out-Null

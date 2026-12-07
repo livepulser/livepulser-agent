@@ -122,8 +122,19 @@ jobs:
           name: windows-amd64
           path: dist/*.zip
 
+  windows-installer:
+    # install.ps1 runs only on Windows, so create its service there, under the Windows
+    # PowerShell 5.1 that Windows ships and under PowerShell 7.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - name: Service under Windows PowerShell 5.1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\service.ps1
+      - name: Service under PowerShell 7
+        run: pwsh -NoProfile -File tests\windows\service.ps1
+
   publish:
-    needs: [scripts, linux, linux-smoke, macos, windows]
+    needs: [scripts, linux, linux-smoke, macos, windows, windows-installer]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

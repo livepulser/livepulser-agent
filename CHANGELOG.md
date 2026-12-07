@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-07
+
+### Fixed
+
+- The Windows installer failed with `sc.exe create failed (1639)` in Windows PowerShell 5.1, the PowerShell that ships with Windows: the quoted program path in the service command reached `sc.exe` split at the first space. The installer now passes that command line unchanged, and the release checks the service it creates under Windows PowerShell 5.1 and PowerShell 7.
+
 ## [1.1.2] - 2026-11-28
 
 ### Changed
@@ -55,5 +61,6 @@ First public release.
 - Release archives for Linux (amd64, arm64), macOS (universal) and Windows (amd64), with a `SHA256SUMS` file.
 - Unit tests with procfs fixtures, and an integration test against a local fake API, run under AddressSanitizer and UndefinedBehaviorSanitizer where available. CI covers Linux (amd64, arm64), macOS (arm64, x86_64) and Windows.
 
-[Unreleased]: https://github.com/livepulser/livepulser-agent/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/livepulser/livepulser-agent/compare/v1.1.3...HEAD
+[1.1.3]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.3
 [1.1.2]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.2

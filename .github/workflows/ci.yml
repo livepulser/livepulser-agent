@@ -91,3 +91,7 @@ jobs:
         run: python tests/integration/run.py build/livepulser-agent-testing.exe
       - name: Version
         run: build\livepulser-agent.exe --version
+      - name: Installer service under Windows PowerShell 5.1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\windows\service.ps1
+      - name: Installer service under PowerShell 7
+        run: pwsh -NoProfile -File tests\windows\service.ps1

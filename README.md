@@ -78,8 +78,8 @@ Download the archive for your architecture from the [releases page](https://gith
 
 ```sh
 sudo apt install libcurl4 ca-certificates          # or: dnf install libcurl ca-certificates
-tar -xzf livepulser-agent-1.1.3-linux-amd64.tar.gz
-cd livepulser-agent-1.1.3-linux-amd64
+tar -xzf livepulser-agent-1.1.4-linux-amd64.tar.gz
+cd livepulser-agent-1.1.4-linux-amd64
 sudo install -m 0755 livepulser-agent /usr/local/bin/livepulser-agent
 sudo install -d -m 0750 /etc/livepulser-agent
 sudo install -m 0640 agent.conf.example /etc/livepulser-agent/agent.conf
@@ -147,7 +147,7 @@ Every release lists the SHA-256 of each file in `SHA256SUMS`, which the install 
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-gh attestation verify livepulser-agent-1.1.3-linux-amd64.tar.gz --repo livepulser/livepulser-agent
+gh attestation verify livepulser-agent-1.1.4-linux-amd64.tar.gz --repo livepulser/livepulser-agent
 ```
 
 ## Configuration

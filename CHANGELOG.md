@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.4] - 2026-12-07
+
+### Fixed
+
+- The Linux installer no longer stops at the user step on SUSE Linux Enterprise 15 (and any system whose `login.defs` has `USERGROUPS_ENAB no`). There `useradd` does not create a group of the same name, so the install stopped with `chgrp: invalid group: 'livepulser-agent'`. The installer now creates the `livepulser-agent` group itself, and running it again repairs a user that an earlier failed run left without the group.
+- The Windows one-line install (`irm .../install.ps1`) now works with the default execution policy of Windows client editions. It ran `install.ps1` from the downloaded archive as a file, which that policy blocks; scripts are now allowed for that PowerShell process only.
+
 ## [1.1.3] - 2026-12-07
 
 ### Fixed
@@ -61,6 +68,7 @@ First public release.
 - Release archives for Linux (amd64, arm64), macOS (universal) and Windows (amd64), with a `SHA256SUMS` file.
 - Unit tests with procfs fixtures, and an integration test against a local fake API, run under AddressSanitizer and UndefinedBehaviorSanitizer where available. CI covers Linux (amd64, arm64), macOS (arm64, x86_64) and Windows.
 
-[Unreleased]: https://github.com/livepulser/livepulser-agent/compare/v1.1.3...HEAD
+[Unreleased]: https://github.com/livepulser/livepulser-agent/compare/v1.1.4...HEAD
+[1.1.4]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.4
 [1.1.3]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.3
 [1.1.2]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.2

@@ -217,12 +217,23 @@ if [ "$os" = Linux ] && ldd "$src/livepulser-agent" 2>/dev/null | grep -q 'libcu
 	fi
 fi
 
+# The group is made first and on its own: useradd only makes a same-named group where
+# login.defs has USERGROUPS_ENAB yes (Debian, RHEL, openSUSE), not on SUSE Linux
+# Enterprise 15, and the files below are chgrp'd to it. An earlier run there could
+# leave the user without it.
 create_user_linux() {
-	id -u "$user" >/dev/null 2>&1 && return 0
+	if ! getent group "$group" >/dev/null 2>&1; then
+		say "Creating the $group system group"
+		groupadd --system "$group"
+	fi
+	if id -u "$user" >/dev/null 2>&1; then
+		[ "$(id -gn "$user")" = "$group" ] || usermod -g "$group" "$user"
+		return 0
+	fi
 	nologin=$(command -v nologin 2>/dev/null || true)
 	[ -n "$nologin" ] || nologin=/bin/false
 	say "Creating the $user system user"
-	useradd --system --no-create-home --shell "$nologin" "$user"
+	useradd --system --no-create-home --shell "$nologin" --gid "$group" "$user"
 }
 
 create_user_macos() {

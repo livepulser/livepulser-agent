@@ -42,6 +42,11 @@ try {
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
     $installer = Join-Path (Join-Path $tmp $name) 'install.ps1'
     if (-not (Test-Path $installer)) { throw 'The archive has no install.ps1' }
+    # This script runs as a script block, which the execution policy does not cover, but
+    # install.ps1 is a file on disk and is blocked by the default policy on Windows client
+    # editions (Restricted). Allow scripts for this PowerShell process only; a policy set
+    # by Group Policy still wins, and then the call below fails with Windows' own message.
+    try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction Stop } catch { }
     & $installer -MonitorId $MonitorId -Endpoint $Endpoint
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue

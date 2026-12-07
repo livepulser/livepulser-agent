@@ -107,7 +107,7 @@ The session and sequence reservation survive the upgrade.
 
 | Platform | Steps |
 | --- | --- |
-| Linux | `sudo systemctl disable --now livepulser-agent && sudo make uninstall`, then remove `/etc/livepulser-agent`, `/var/lib/livepulser-agent` and the user |
+| Linux | `sudo systemctl disable --now livepulser-agent && sudo make uninstall`, then remove `/etc/livepulser-agent`, `/var/lib/livepulser-agent`, the `livepulser-agent` user and its group (`sudo userdel livepulser-agent; sudo groupdel livepulser-agent`) |
 | macOS | `sudo ./uninstall.sh --purge` |
 | Windows | `.\uninstall.ps1 -Purge` from an elevated PowerShell prompt |
 

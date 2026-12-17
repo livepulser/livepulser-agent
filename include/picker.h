@@ -21,7 +21,7 @@ struct lp_pick_item {
 	char name[LP_PICK_TEXT];   /* first column */
 	char detail[LP_PICK_TEXT]; /* second column */
 	char size[16];             /* right-aligned, may be empty */
-	char use[16];              /* right-aligned, may be empty */
+	char use[24];              /* right-aligned, may be empty; fits "-2147483648 connected" */
 	char value[LP_DISK_PATH_SIZE]; /* what choosing it means: a whole disk path, never cut */
 };
 

@@ -32,8 +32,9 @@ class Api:
         self.version = 1
         self.active = True
         self.schema = 2
-        # Real CPU on busy CI hosts can exceed lower thresholds; tests change it explicitly.
-        self.cpu_threshold = 100
+        # No CPU rule unless a test sets one: a saturated CI host reads 100% and would breach
+        # even a limit of 100, which adds breach uploads to tests about something else.
+        self.cpu_threshold = None
         self.interval = INTERVAL
         self.key = KEY
         self.forced = []
@@ -54,8 +55,10 @@ class Api:
         body = json.dumps({
             "schema_version": self.schema, "config_version": self.version,
             "report_interval_seconds": self.interval, "sample_seconds": SAMPLE,
-            "settings": {"cpu": self.cpu_threshold, "disk_path": self.disk_path, "network_interface": self.network},
-            "thresholds": dict({"cpu_percent": self.cpu_threshold}, **self.extra_thresholds),
+            "settings": dict({"disk_path": self.disk_path, "network_interface": self.network},
+                             **({} if self.cpu_threshold is None else {"cpu": self.cpu_threshold})),
+            "thresholds": dict({} if self.cpu_threshold is None else {"cpu_percent": self.cpu_threshold},
+                               **self.extra_thresholds),
             "rules": {"breach_seconds": 2, "recovery_seconds": 2, "recovery_margin": 0},
             "offline_after_seconds": self.interval * 3 + 30, "active": self.active,
         }).encode()
@@ -378,7 +381,7 @@ def main():
         assert 700 <= tx <= 1300 and 1400 <= rx <= 2600, samples
     gaps = [b["time"] - a["time"] for a, b in zip(first, first[1:])]
     if not all(INTERVAL * 0.8 <= g <= INTERVAL * 1.4 for g in gaps):
-        statuses = [(r["kind"], r["status"], r["body"]["trigger"] if r["body"] else None) for r in API.log]
+        statuses = [(r["kind"], r["status"], r["body"].get("trigger") if r["body"] else None) for r in API.log]
         raise AssertionError("upload gaps %s\nrequests %s\nagent log:\n%s" % (gaps, statuses, agent.output()[-4000:]))
     print("ok   samples every second, uploaded in batches every two seconds")
 
@@ -386,7 +389,8 @@ def main():
     inventory = API.requests("inventory", 204)[0]
     assert inventory["time"] > API.requests("config", 200)[0]["time"]
     assert inventory["body"]["disks"] and inventory["body"]["adapters"], inventory["body"]
-    assert any(d["path"] == ("C:\\" if SYSTEM == "Windows" else "/") for d in inventory["body"]["disks"]), inventory["body"]
+    # The system drive is "/" on every system (on Windows named after %SystemDrive%), the server's default.
+    assert any(d["path"] == "/" for d in inventory["body"]["disks"]), inventory["body"]
     # Checked again every 5 minutes (5 s here): unchanged, so not sent again.
     time.sleep(7)
     assert len(API.requests("inventory")) == 1, [r["body"] for r in API.requests("inventory")]
@@ -437,10 +441,12 @@ def main():
     assert all(r["body"]["schema_version"] == 2 for r in uploads("interval") if r["time"] > changed)
     print("ok   Overall sends schema 3 with the fullest disk, alerts on it, and goes back to schema 2")
 
+    # Counted from here: the Overall test above already caused a breach and a recovery.
+    breaches, recoveries = len(uploads("breach")), len(uploads("recovery"))
     API.bump(cpu_threshold=0)
-    wait_for(lambda: uploads("breach"), 15, "an immediate breach upload")
-    API.bump(cpu_threshold=100)
-    wait_for(lambda: uploads("recovery"), 15, "an immediate recovery upload")
+    wait_for(lambda: len(uploads("breach")) > breaches, 15, "an immediate breach upload")
+    API.bump(cpu_threshold=None)
+    wait_for(lambda: len(uploads("recovery")) > recoveries, 15, "an immediate recovery upload")
     print("ok   local rule changes upload immediately as breach and recovery")
 
     with API.lock:
@@ -580,6 +586,6 @@ if __name__ == "__main__":
         if LAST_AGENT:
             with open(LAST_AGENT[-1].log_path) as f:
                 sys.stderr.write("--- agent log ---\n" + f.read()[-6000:] + "\n")
-        statuses = [(r["kind"], r["status"], round(r["time"], 2), r["body"]["trigger"] if r["body"] else None) for r in API.log[-30:]]
+        statuses = [(r["kind"], r["status"], round(r["time"], 2), r["body"].get("trigger") if r["body"] else None) for r in API.log[-30:]]
         sys.stderr.write("--- last requests ---\n%s\n" % statuses)
         raise

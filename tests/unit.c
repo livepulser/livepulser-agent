@@ -947,7 +947,7 @@ static void test_overall(void)
 		char path[LP_DISK_PATH_SIZE];
 		memset(path, 'x', 250);
 		path[0] = '/';
-		snprintf(path + 250, sizeof path - 250, "%02d", i);
+		snprintf(path + 250, sizeof path - 250, "%02u", (unsigned)i % 100u);
 		many[i] = disk(path, path, 1, 1, false);
 	}
 	CHECK(lp_inventory_write(many, LP_MAX_DISKS, ad, 3, "", (char *)buf, sizeof buf, &len) == 0);

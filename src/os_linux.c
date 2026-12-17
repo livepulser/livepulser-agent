@@ -233,7 +233,7 @@ int lp_os_adapters(struct lp_adapter *out, int cap)
 		if (e->d_name[0] == '.' || strcmp(e->d_name, "lo") == 0 || strlen(e->d_name) >= sizeof a.name)
 			continue;
 		memset(&a, 0, sizeof a);
-		snprintf(a.name, sizeof a.name, "%s", e->d_name);
+		snprintf(a.name, sizeof a.name, "%.*s", (int)sizeof a.name - 1, e->d_name); /* fits: checked above */
 		snprintf(path, sizeof path, "/sys/class/net/%s/type", a.name);
 		ether = read_sys(path, buf, sizeof buf) && strcmp(buf, "1") == 0;
 		snprintf(path, sizeof path, "/sys/class/net/%s/device", a.name);

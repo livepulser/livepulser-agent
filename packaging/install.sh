@@ -7,6 +7,10 @@
 # The script asks for the monitor API key on the terminal, so the key never appears in
 # the command line or the shell history. Without a terminal, pass --api-key-file.
 #
+# On a new installation with a terminal it first shows a chooser for the disk and the
+# network adapter to report (or Overall: all of them as one); --disk and --network
+# choose without it. The choice is saved on the server, where the dashboard can change it.
+#
 # It downloads the release archive for this machine, checks it against SHA256SUMS,
 # verifies the key and configuration with --check, and only then installs and
 # (re)starts the service. If anything fails, the existing installation is unchanged.
@@ -20,6 +24,9 @@ DEFAULT_ENDPOINT="https://rs.livepulser.com"
 monitor_id=""
 endpoint=""
 key_file=""
+disk=""
+network=""
+choose=0
 tmp=""
 tty_echo_off=0
 
@@ -32,13 +39,18 @@ die() {
 usage() {
 	cat <<EOF
 Usage: install.sh [--monitor-id ID] [--api-key-file PATH] [--endpoint URL]
+                  [--choose | --disk VALUE --network VALUE]
 
   --monitor-id ID       resource monitor ID from the dashboard (required for a new install)
   --api-key-file PATH   read the API key from PATH instead of asking for it
   --endpoint URL        API origin (default $DEFAULT_ENDPOINT)
+  --choose              show the disk and network chooser on an upgrade too
+  --disk VALUE          the disk to report: a mount point such as /data, or overall
+  --network VALUE       the network adapter: a name such as eth0, overall, or auto
 
 Without --api-key-file the key is read from the terminal. On an upgrade, press
-Enter to keep the current key.
+Enter to keep the current key. A new installation with a terminal shows the
+disk and network chooser first; the dashboard can change the choice later.
 EOF
 }
 
@@ -61,6 +73,11 @@ while [ $# -gt 0 ]; do
 	--api-key-file=*) key_file=${1#*=}; shift ;;
 	--endpoint) [ $# -ge 2 ] || die "--endpoint needs a value"; endpoint=$2; shift 2 ;;
 	--endpoint=*) endpoint=${1#*=}; shift ;;
+	--disk) [ $# -ge 2 ] || die "--disk needs a value"; disk=$2; shift 2 ;;
+	--disk=*) disk=${1#*=}; shift ;;
+	--network) [ $# -ge 2 ] || die "--network needs a value"; network=$2; shift 2 ;;
+	--network=*) network=${1#*=}; shift ;;
+	--choose) choose=1; shift ;;
 	-h | --help) usage; exit 0 ;;
 	*) usage >&2; die "unknown option: $1" ;;
 	esac
@@ -80,6 +97,9 @@ if [ -n "$endpoint" ]; then
 	https://*) ;;
 	*) die "--endpoint must start with https://" ;;
 	esac
+fi
+if [ "$choose" = 1 ] && { [ -n "$disk" ] || [ -n "$network" ]; }; then
+	die "use --choose or --disk/--network, not both"
 fi
 
 # --- Platform ---------------------------------------------------------------
@@ -137,33 +157,13 @@ if [ -s "$keyf" ] && [ "$monitor_id" = "$installed_id" ]; then
 	keep_key=1
 fi
 
-key=""
-if [ -n "$key_file" ]; then
-	[ -r "$key_file" ] || die "cannot read $key_file"
-	key=$(tr -d ' \r\n' <"$key_file")
-elif (: </dev/tty) 2>/dev/null; then
-	if [ "$keep_key" = 1 ]; then
-		printf 'Resource monitor API key (press Enter to keep the current key): ' >/dev/tty
-	else
-		printf 'Resource monitor API key: ' >/dev/tty
-	fi
-	if stty -echo </dev/tty 2>/dev/null; then
-		tty_echo_off=1
-	fi
-	IFS= read -r key </dev/tty || key=""
-	if [ "$tty_echo_off" = 1 ]; then
-		stty echo </dev/tty 2>/dev/null || true
-		tty_echo_off=0
-	fi
-	printf '\n' >/dev/tty
-	key=$(printf '%s' "$key" | tr -d ' \r\n')
+# A terminal to ask on: the key prompt and the chooser read /dev/tty, not stdin,
+# which is the script itself under curl | sh.
+tty=0
+if (: </dev/tty) 2>/dev/null && (: >/dev/tty) 2>/dev/null; then
+	tty=1
 fi
-if [ -z "$key" ]; then
-	[ "$keep_key" = 1 ] || die "the API key is required (no terminal to ask on: pass --api-key-file)"
-	say "Keeping the current API key"
-elif ! printf '%s\n' "$key" | grep -Eq '^[A-Za-z0-9_-]{43}$'; then
-	die "that doesn't look like a resource monitor API key (43 characters, shown once in the dashboard)"
-fi
+[ "$choose" = 0 ] || [ "$tty" = 1 ] || die "--choose needs a terminal (or pass --disk and --network)"
 
 # --- Download and verify -----------------------------------------------------
 
@@ -215,6 +215,69 @@ if [ "$os" = Linux ] && ldd "$src/livepulser-agent" 2>/dev/null | grep -q 'libcu
 	else
 		die "libcurl is missing; install it with your package manager and run this again"
 	fi
+fi
+
+# --- Disk and network choice ---------------------------------------------------
+# Shown before the key on a new installation that asks for the key on the terminal,
+# or with --choose. It runs the new binary, so it comes after libcurl is in place.
+# Esc cancels the whole installation.
+
+choice=""
+if [ "$choose" = 1 ] || { [ "$tty" = 1 ] && [ "$keep_key" = 0 ] && [ -z "$key_file" ] && [ -z "$disk" ] && [ -z "$network" ]; }; then
+	# On an upgrade the list starts on what the server measures now, not on / and
+	# Automatic, so going through it with Enter changes nothing.
+	set --
+	if [ "$keep_key" = 1 ] && [ -f "$conf" ]; then
+		now=$("$src/livepulser-agent" --config "$conf" --check 2>/dev/null) || now=""
+		cur_disk=$(printf '%s\n' "$now" | sed -n 's/^disk path //p')
+		cur_net=$(printf '%s\n' "$now" | sed -n 's/^network interface //p')
+		case $cur_disk in "overall "*) cur_disk=overall ;; "(invalid)") cur_disk="" ;; esac
+		case $cur_net in "overall "*) cur_net=overall ;; "(default route)") cur_net=auto ;; "(invalid)") cur_net="" ;; esac
+		[ -z "$cur_disk" ] || set -- --disk "$cur_disk"
+		[ -z "$cur_net" ] || set -- "$@" --network "$cur_net"
+	fi
+	set +e
+	"$src/livepulser-agent" --choose --choice-file "$tmp/choice" "$@" </dev/tty >/dev/tty
+	rc=$?
+	set -e
+	case $rc in
+	0) choice=$tmp/choice ;;
+	2 | 130) die "cancelled. Nothing was changed." ;;
+	*)
+		[ "$choose" = 0 ] || die "the disk and network chooser could not start (exit code $rc). Nothing was changed."
+		say "The disk and network chooser could not start; the agent reports / and the default network adapter. Change them in the dashboard."
+		;;
+	esac
+fi
+
+# --- API key -------------------------------------------------------------------
+
+key=""
+if [ -n "$key_file" ]; then
+	[ -r "$key_file" ] || die "cannot read $key_file"
+	key=$(tr -d ' \r\n' <"$key_file")
+elif [ "$tty" = 1 ]; then
+	if [ "$keep_key" = 1 ]; then
+		printf 'Resource monitor API key (press Enter to keep the current key): ' >/dev/tty
+	else
+		printf 'Resource monitor API key: ' >/dev/tty
+	fi
+	if stty -echo </dev/tty 2>/dev/null; then
+		tty_echo_off=1
+	fi
+	IFS= read -r key </dev/tty || key=""
+	if [ "$tty_echo_off" = 1 ]; then
+		stty echo </dev/tty 2>/dev/null || true
+		tty_echo_off=0
+	fi
+	printf '\n' >/dev/tty
+	key=$(printf '%s' "$key" | tr -d ' \r\n')
+fi
+if [ -z "$key" ]; then
+	[ "$keep_key" = 1 ] || die "the API key is required (no terminal to ask on: pass --api-key-file)"
+	say "Keeping the current API key"
+elif ! printf '%s\n' "$key" | grep -Eq '^[A-Za-z0-9_-]{43}$'; then
+	die "that doesn't look like a resource monitor API key (43 characters, shown once in the dashboard)"
 fi
 
 # The group is made first and on its own: useradd only makes a same-named group where
@@ -362,6 +425,31 @@ else
 		launchctl bootstrap system "$plist"
 	fi
 	logs="tail -f $var/agent.log"
+fi
+
+# Saved like a dashboard edit once the new agent runs: the agent switches with its
+# next upload. Saved earlier, a failed step above would leave the old agent running
+# with a choice it can't measure. A server or key that refuses it changes nothing else.
+if [ -n "$choice" ] || [ -n "$disk" ] || [ -n "$network" ]; then
+	set --
+	if [ -n "$choice" ]; then
+		chgrp "$group" "$choice"
+		chmod 0640 "$choice"
+		set -- --choice-file "$choice"
+	fi
+	[ -z "$disk" ] || set -- "$@" --disk "$disk"
+	[ -z "$network" ] || set -- "$@" --network "$network"
+	say "Saving the disk and network choice"
+	set +e
+	as_service_user "$stage/livepulser-agent" --config "$stage/check.conf" --save-choice "$@" >"$tmp/choice.out" 2>&1
+	rc=$?
+	set -e
+	if [ "$rc" -eq 0 ]; then
+		sed 's/^/    /' "$tmp/choice.out"
+	else
+		sed 's/^/    /' "$tmp/choice.out" >&2
+		say "The disk and network choice was not saved (exit code $rc)"
+	fi
 fi
 
 say "livepulser-agent $VERSION is running for monitor $monitor_id"

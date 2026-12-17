@@ -25,6 +25,7 @@ GET /v1/resource/{monitor_id}/config
 ```
 
 - `report_interval_seconds` (30–3600) is how often the agent uploads; `sample_seconds` is how often it measures.
+- `settings.disk_path` is a path (`/`, `/data`, `D:\`) or `overall`: every local disk as one (see [metrics](metrics.md#disk--disk_percent)). `settings.network_interface` is an interface name, `overall` (every physical adapter as one), or empty or `auto` for the default route. Agents before 1.2.0 report the metric as unavailable for `overall`.
 - `thresholds` uses the metric names below. `rules` decides when an alert opens and recovers (see [Alerts](#alerts)).
 - Unknown fields are ignored; an unknown `schema_version` makes the agent exit with code 78. The body is limited to 16 KiB and nesting to 16 levels.
 - The response carries an `ETag`; refreshes send `If-None-Match` and a 304 keeps the cached configuration.
@@ -58,10 +59,38 @@ Content-Type: application/json
 - One upload carries 1–60 samples and must stay under 8 KiB. Unavailable readings are `null`; percentages are 0–100 and rates 0–10¹² bytes per second.
 - The last sample must end within five minutes before or two minutes after server time.
 - `trigger` is `interval` for the regular upload, or `breach` / `recovery` when the agent's local evaluation changes state. Those upload immediately, at most four per minute.
+- **Schema 3** (agent 1.2.0 and later, sent when `disk_path` is `overall`): each sample has a ninth value, `disk_max_percent`, the usage of the fullest single disk, and the envelope may carry `disk_max_path` (that disk's name, at most 128 characters). With Overall, `thresholds` has `disk_max_percent` instead of `disk_percent`, so the alert fires when any one disk passes the limit. Without Overall the agent sends schema 2.
 - `boot_id` identifies an agent session: a random UUID kept in the state directory. `sequence` increases strictly within a session and is reserved on disk in blocks of 256, so it is never reused after a restart.
 - `agent.os` is `linux`, `darwin` or `windows`; the dashboard shows it as the server platform.
 
 Samples that fail to upload stay buffered (up to 60) and go out with the next upload; the server ignores samples it has already counted, so retries never double count.
+
+## Disks and adapters
+
+```
+PUT /v1/resource/{monitor_id}/inventory
+Content-Type: application/json
+```
+
+```json
+{
+  "schema_version": 1,
+  "default_interface": "eth0",
+  "disks": [{"path": "/", "name": "/", "fs": "ext4", "label": "", "total": 52521566208, "external": false, "overall": true}],
+  "adapters": [{"name": "eth0", "label": "", "kind": "ethernet", "physical": true, "up": true}]
+}
+```
+
+What the agent can measure, so the dashboard offers the same choice as the installer. At most 32 disks and 32 adapters, under 8 KiB; `kind` is `ethernet`, `wifi` or `other`; `overall` says whether the disk counts in Overall. The agent sends it after its first configuration, when the list changes (checked every 5 minutes; a change in a disk's size alone doesn't count) and once a day. The server answers 204; 422 means the body was refused, and a 404 or 405 (a server without this endpoint) makes the agent wait a day before it tries again.
+
+```
+PUT /v1/resource/{monitor_id}/selection
+Content-Type: application/json
+
+{"disk_path": "overall", "network_interface": "auto"}
+```
+
+Saves a disk and network choice as if made in the dashboard (`livepulser-agent --save-choice`, used by the installers). A missing field keeps the current choice; `network_interface` `auto` follows the default route. The change reaches the agent as a new configuration version. Limited to 6 per minute.
 
 ## Responses
 

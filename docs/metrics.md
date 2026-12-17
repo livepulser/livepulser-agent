@@ -57,9 +57,15 @@ The value is used capacity of one filesystem, chosen by `disk_path` in the dashb
 
 The value is unavailable when the path is invalid, inaccessible, or reports zero capacity.
 
+### Overall and `disk_max_percent`
+
+With `disk_path` set to `overall`, `disk_percent` is the used share of all local disks together: the sum of their used space over the sum of their capacity. Each filesystem counts once, so bind mounts, Btrfs subvolumes, an APFS container's volumes and a ZFS pool are not counted twice. USB and removable disks are left out, except the disk the system runs from (for example a Raspberry Pi booting from a USB SSD). Network filesystems, `tmpfs` and other virtual filesystems never count.
+
+Overall also reports `disk_max_percent`, the usage of the fullest single disk, and its name. The alert uses that value, so one nearly full disk still alerts while the total looks healthy.
+
 ## Network — `network_tx_bytes_per_second`, `network_rx_bytes_per_second`
 
-These are byte counters for exactly one interface, divided by the window length in seconds. Transmit is upload and receive is download, and both are in **bytes** per second.
+These are byte counters for one interface (or, with Overall, every physical adapter added together), divided by the window length in seconds. Transmit is upload and receive is download, and both are in **bytes** per second.
 
 | Platform | Counters | Interface names |
 | --- | --- | --- |
@@ -75,6 +81,8 @@ Choosing the interface:
    - **macOS:** the unscoped default route, since scoped defaults exist for every additional network service.
    - **Windows:** the lowest sum of route metric and interface metric, which is how Windows chooses.
 3. If two different interfaces are equally preferred, the choice is ambiguous. Both network metrics are then reported as unavailable until an interface is configured.
+
+With `network_interface` set to `overall`, the agent adds up the counters of every physical adapter: wired and wireless network cards, not loopback, Docker, bridges, VPN tunnels or other virtual adapters. When an adapter appears, disappears or is replaced, that window is unavailable and the next one counts the new set.
 
 The selection is rechecked every five minutes and whenever the configuration changes. A window is unavailable when the interface disappears or is replaced, or when its counters go backwards.
 

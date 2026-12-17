@@ -27,7 +27,7 @@ void lp_rules_rebase(struct lp_rules *r, const struct lp_config *old, const stru
 
 static double recovery_level(const struct lp_config *c, int i)
 {
-	if (i >= LP_M_NET_TX)
+	if (!lp_metric_is_percent(i))
 		return c->threshold[i] * (1 - c->recovery_margin / 100);
 	return c->threshold[i] - c->recovery_margin;
 }

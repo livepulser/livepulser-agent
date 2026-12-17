@@ -13,6 +13,8 @@ struct lp_transport {
 	CURL *curl;
 	char config_url[LP_ENDPOINT_SIZE + 64];
 	char telemetry_url[LP_ENDPOINT_SIZE + 64];
+	char inventory_url[LP_ENDPOINT_SIZE + 64];
+	char selection_url[LP_ENDPOINT_SIZE + 64];
 	char auth[96];
 	char errbuf[CURL_ERROR_SIZE];
 	struct lp_response *response;
@@ -102,7 +104,8 @@ static bool is_tls_error(CURLcode c)
 	       c == CURLE_SSL_CACERT_BADFILE || c == CURLE_SSL_CERTPROBLEM || c == CURLE_SSL_CIPHER;
 }
 
-static int perform(struct lp_transport *t, const char *url, struct curl_slist *headers, const char *body, size_t len, struct lp_response *r)
+static int perform(struct lp_transport *t, const char *url, struct curl_slist *headers, const char *body, size_t len, struct lp_response *r,
+		   const char *method)
 {
 	CURLcode c;
 
@@ -121,7 +124,9 @@ static int perform(struct lp_transport *t, const char *url, struct curl_slist *h
 	} else {
 		curl_easy_setopt(t->curl, CURLOPT_HTTPGET, 1L);
 	}
+	curl_easy_setopt(t->curl, CURLOPT_CUSTOMREQUEST, method);
 	c = curl_easy_perform(t->curl);
+	curl_easy_setopt(t->curl, CURLOPT_CUSTOMREQUEST, NULL);
 	curl_easy_setopt(t->curl, CURLOPT_HTTPHEADER, NULL);
 	wipe_headers(headers);
 
@@ -161,10 +166,10 @@ int lp_fetch_config(struct lp_transport *t, const char *etag, struct lp_response
 		snprintf(r->error, sizeof r->error, "out of memory");
 		return -1;
 	}
-	return perform(t, t->config_url, next, NULL, 0, r);
+	return perform(t, t->config_url, next, NULL, 0, r, NULL);
 }
 
-int lp_send_report(struct lp_transport *t, const char *body, size_t len, struct lp_response *r)
+static int send_json(struct lp_transport *t, const char *url, const char *method, const char *body, size_t len, struct lp_response *r)
 {
 	struct curl_slist *h = auth_headers(t), *next;
 
@@ -177,7 +182,17 @@ int lp_send_report(struct lp_transport *t, const char *body, size_t len, struct 
 		snprintf(r->error, sizeof r->error, "out of memory");
 		return -1;
 	}
-	return perform(t, t->telemetry_url, next, body, len, r);
+	return perform(t, url, next, body, len, r, method);
+}
+
+int lp_send_report(struct lp_transport *t, const char *body, size_t len, struct lp_response *r)
+{
+	return send_json(t, t->telemetry_url, NULL, body, len, r);
+}
+
+int lp_put_json(struct lp_transport *t, enum lp_put_target target, const char *body, size_t len, struct lp_response *r)
+{
+	return send_json(t, target == LP_PUT_INVENTORY ? t->inventory_url : t->selection_url, "PUT", body, len, r);
 }
 
 void lp_transport_set_key(struct lp_transport *t, const char *api_key)
@@ -204,6 +219,8 @@ struct lp_transport *lp_transport_new(const struct lp_options *o, const char *ap
 	}
 	snprintf(t->config_url, sizeof t->config_url, "%s/v1/resource/%s/config", o->endpoint, o->monitor_id);
 	snprintf(t->telemetry_url, sizeof t->telemetry_url, "%s/v1/resource/%s/telemetry", o->endpoint, o->monitor_id);
+	snprintf(t->inventory_url, sizeof t->inventory_url, "%s/v1/resource/%s/inventory", o->endpoint, o->monitor_id);
+	snprintf(t->selection_url, sizeof t->selection_url, "%s/v1/resource/%s/selection", o->endpoint, o->monitor_id);
 	lp_transport_set_key(t, api_key);
 
 	curl_easy_setopt(t->curl, CURLOPT_NOSIGNAL, 1L);

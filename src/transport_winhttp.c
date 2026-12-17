@@ -20,6 +20,8 @@ struct lp_transport {
 	bool secure;
 	wchar_t config_path[WIDE_URL_SIZE];
 	wchar_t telemetry_path[WIDE_URL_SIZE];
+	wchar_t inventory_path[WIDE_URL_SIZE];
+	wchar_t selection_path[WIDE_URL_SIZE];
 	char key[LP_API_KEY_LEN + 1];
 	char body[LP_MAX_CONFIG_BYTES + 1];
 };
@@ -145,6 +147,12 @@ int lp_send_report(struct lp_transport *t, const char *body, size_t len, struct 
 	return perform(t, L"POST", t->telemetry_path, "Content-Type: application/json\r\n", body, len, r);
 }
 
+int lp_put_json(struct lp_transport *t, enum lp_put_target target, const char *body, size_t len, struct lp_response *r)
+{
+	return perform(t, L"PUT", target == LP_PUT_INVENTORY ? t->inventory_path : t->selection_path,
+		       "Content-Type: application/json\r\n", body, len, r);
+}
+
 void lp_transport_set_key(struct lp_transport *t, const char *api_key)
 {
 	snprintf(t->key, sizeof t->key, "%s", api_key);
@@ -213,6 +221,8 @@ struct lp_transport *lp_transport_new(const struct lp_options *o, const char *ap
 	}
 	_snwprintf(t->config_path, WIDE_URL_SIZE, L"/v1/resource/%hs/config", o->monitor_id);
 	_snwprintf(t->telemetry_path, WIDE_URL_SIZE, L"/v1/resource/%hs/telemetry", o->monitor_id);
+	_snwprintf(t->inventory_path, WIDE_URL_SIZE, L"/v1/resource/%hs/inventory", o->monitor_id);
+	_snwprintf(t->selection_path, WIDE_URL_SIZE, L"/v1/resource/%hs/selection", o->monitor_id);
 	lp_transport_set_key(t, api_key);
 	return t;
 }

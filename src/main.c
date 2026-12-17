@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "agent.h"
+#include "choose.h"
 #include "collector.h"
 #include "config.h"
 #include "log.h"
@@ -14,6 +15,7 @@
 #include "protocol.h"
 #include "rules.h"
 #include "service.h"
+#include "sources.h"
 #include "state.h"
 #include "transport.h"
 
@@ -51,6 +53,15 @@ struct agent {
 	bool reported_once;
 	char body[LP_MAX_REPORT_BYTES + 1];
 	size_t body_len;
+	/* The fullest disk at the latest sample, with disk "overall". */
+	char disk_max_path[LP_DISK_PATH_SIZE];
+
+	/* The disks and adapters sent to the server, so the dashboard can offer them. */
+	int64_t next_inventory_ms;
+	int64_t inventory_sent_ms;
+	uint64_t inventory_hash;
+	bool inventory_sent;
+	bool inventory_unsupported; /* the last try got 404: logged once */
 };
 
 static int64_t min64(int64_t a, int64_t b)
@@ -271,7 +282,8 @@ static void handle_telemetry(struct agent *a, const struct lp_response *r, size_
 static void upload(struct agent *a, const char *trigger)
 {
 	struct lp_report rep = {.config_version = a->cfg.config_version, .trigger = trigger, .arch = lp_arch(),
-				.samples = a->batch, .count = a->batch_count};
+				.samples = a->batch, .count = a->batch_count, .disk_overall = a->cfg.disk_overall,
+				.disk_max_path = a->disk_max_path};
 	struct lp_response r;
 	int64_t now = lp_mono_ms();
 	char err[160];
@@ -352,7 +364,7 @@ static void close_window(struct agent *a)
 	status = lp_window_check(a->cfg.sample_s, &a->baseline.clock, &end.clock, &duration);
 	if (status == LP_WINDOW_OK) {
 		const struct lp_metrics *m = &smp.metrics;
-		lp_collect_metrics(&a->cfg, &a->baseline, &end, duration, &smp.metrics);
+		lp_collect_metrics(&a->cfg, &a->baseline, &end, duration, &smp.metrics, a->disk_max_path, sizeof a->disk_max_path);
 		smp.end_ms = end.clock.real_ms;
 		smp.duration_ms = duration;
 		push_sample(a, &smp);
@@ -383,6 +395,83 @@ static void close_window(struct agent *a)
 		if (event_allowed(a, end.clock.mono_ms))
 			upload(a, trigger);
 	}
+}
+
+static uint64_t fnv1a(const char *s, size_t n)
+{
+	uint64_t h = 1469598103934665603ULL;
+
+	for (size_t i = 0; i < n; i++)
+		h = (h ^ (unsigned char)s[i]) * 1099511628211ULL;
+	return h;
+}
+
+/*
+ * Sends the disks and adapters this server has, so the dashboard can offer the
+ * same choice as the installer. Checked every 5 minutes; sent when it changed, and
+ * once a day anyway. A server without the endpoint yet (404) is asked again a day later.
+ */
+static void send_inventory(struct agent *a, int64_t now)
+{
+	static struct lp_disk disks[LP_MAX_DISKS], stable[LP_MAX_DISKS];
+	static char body[LP_INVENTORY_MAX_BYTES + 1], shape[LP_INVENTORY_MAX_BYTES + 1];
+	struct lp_adapter adapters[LP_MAX_ADAPTERS];
+	char def[LP_IFNAME_SIZE] = "";
+	struct lp_response r;
+	size_t len, shape_len;
+	uint64_t hash;
+	int nd = lp_os_disks(disks, LP_MAX_DISKS), na = lp_os_adapters(adapters, LP_MAX_ADAPTERS);
+
+	a->next_inventory_ms = now + lp_seconds(300);
+	if (lp_os_default_interface(def) != LP_ROUTE_FOUND)
+		def[0] = '\0';
+	if (lp_inventory_write(disks, nd > 0 ? nd : 0, adapters, na > 0 ? na : 0, def, body, sizeof body, &len) != 0)
+		return;
+	/* Sizes move all the time on ZFS (snapshots, VM volumes): changed means a disk or an
+	 * adapter came or went, and the daily upload brings the sizes up to date. */
+	for (int i = 0; i < nd; i++) {
+		stable[i] = disks[i];
+		stable[i].total = 0;
+	}
+	if (lp_inventory_write(stable, nd > 0 ? nd : 0, adapters, na > 0 ? na : 0, def, shape, sizeof shape, &shape_len) != 0)
+		return;
+	hash = fnv1a(shape, shape_len);
+	if (a->inventory_sent && hash == a->inventory_hash && now - a->inventory_sent_ms < lp_seconds(86400))
+		return;
+	lp_put_json(a->http, LP_PUT_INVENTORY, body, len, &r);
+	if (r.transport_error) {
+		lp_log(LP_DEBUG, "disk and adapter list not sent: %s", r.error);
+		return;
+	}
+	switch (r.status) {
+	case 200:
+	case 204:
+		a->inventory_unsupported = false;
+		lp_log(LP_DEBUG, "sent the disk and adapter list (%d disks, %d adapters)", nd, na);
+		break;
+	case 404:
+	case 405:
+		/* An older server, or one being updated: ask again tomorrow, not every 5 minutes. */
+		a->next_inventory_ms = now + lp_seconds(86400);
+		if (!a->inventory_unsupported)
+			lp_log(LP_INFO, "the server does not take the disk and adapter list yet; trying again in a day");
+		a->inventory_unsupported = true;
+		return;
+	case 422:
+		/* Refused as it is: wait for it to change instead of sending it again. */
+		lp_log(LP_WARN, "the server refused the disk and adapter list: %.120s", r.body_len ? r.body : "HTTP 422");
+		break;
+	case 401:
+		return;
+	default:
+		if (r.retry_after_ms > 0)
+			a->next_inventory_ms = now + max64(r.retry_after_ms, lp_seconds(60));
+		lp_log(LP_DEBUG, "disk and adapter list not sent: HTTP %ld", r.status);
+		return;
+	}
+	a->inventory_sent = true;
+	a->inventory_hash = hash;
+	a->inventory_sent_ms = now;
 }
 
 static void reload_key(struct agent *a)
@@ -420,7 +509,13 @@ static int run(struct agent *a)
 				return rc;
 			continue;
 		}
+		if (a->have_config && now >= a->next_inventory_ms) {
+			send_inventory(a, now);
+			continue;
+		}
 		wake = a->next_config_ms;
+		if (a->have_config)
+			wake = min64(wake, a->next_inventory_ms);
 		if (a->have_config && a->cfg.active) {
 			if (!a->window_open) {
 				open_window(a);
@@ -474,9 +569,114 @@ static int check(struct agent *a)
 	       "recover after %ds below threshold (margin %g)\nstatus %s\ndisk path %s\nnetwork interface %s\n",
 	       (long long)c.config_version, c.interval_s, c.sample_s, c.breach_s, c.recovery_s, c.recovery_margin,
 	       c.active ? "active" : "paused",
-	       c.disk_path_valid ? c.disk_path : "(invalid)",
-	       c.interface_explicit ? (c.interface_valid ? c.ifname : "(invalid)") : "(default route)");
+	       c.disk_overall ? "overall (all local disks as one)" : c.disk_path_valid ? c.disk_path : "(invalid)",
+	       c.net_overall ? "overall (all physical adapters as one)"
+	       : c.interface_explicit ? (c.interface_valid ? c.ifname : "(invalid)") : "(default route)");
 	return LP_EXIT_OK;
+}
+
+/* Reads disk=... and network=... lines written by --choose. */
+static int read_choice(const char *path, char *disk, size_t dcap, char *net, size_t ncap)
+{
+	char line[512];
+	FILE *f = fopen(path, "r");
+
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof line, f)) {
+		char *to = NULL;
+		const char *v = NULL;
+		size_t cap = 0, n;
+		line[strcspn(line, "\r\n")] = '\0';
+		if (strncmp(line, "disk=", 5) == 0) {
+			to = disk, cap = dcap, v = line + 5;
+		} else if (strncmp(line, "network=", 8) == 0) {
+			to = net, cap = ncap, v = line + 8;
+		} else {
+			continue;
+		}
+		/* Too long is refused, not cut: a shortened path would point at another disk. */
+		if ((n = strlen(v)) >= cap) {
+			fclose(f);
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		memcpy(to, v, n + 1);
+	}
+	fclose(f);
+	return 0;
+}
+
+/* Saves the installer's choice on the server, where the dashboard shows and changes it. */
+static int save_choice(struct agent *a, const char *file, const char *disk_arg, const char *net_arg)
+{
+	char disk[LP_DISK_PATH_SIZE] = "", net[LP_IFNAME_SIZE] = "", body[1024];
+	struct lp_response r;
+	size_t pos = 0;
+	bool ok;
+
+	if (file && read_choice(file, disk, sizeof disk, net, sizeof net) != 0) {
+		fprintf(stderr, "cannot read %s: %s\n", file, strerror(errno));
+		return LP_EXIT_CONFIG;
+	}
+	if (disk_arg)
+		snprintf(disk, sizeof disk, "%s", disk_arg);
+	if (net_arg)
+		snprintf(net, sizeof net, "%s", net_arg);
+	if ((!disk[0] && !net[0]) || !lp_clean_text(disk, 256) || !lp_clean_text(net, 64)) {
+		fprintf(stderr, "nothing valid to save: give --disk, --network or --choice-file\n");
+		return LP_EXIT_CONFIG;
+	}
+	snprintf(body, sizeof body, "{");
+	pos = 1;
+	ok = true;
+	if (disk[0]) {
+		snprintf(body + pos, sizeof body - pos, "\"disk_path\":");
+		pos = strlen(body);
+		ok = lp_json_string(body, sizeof body, &pos, disk);
+	}
+	if (ok && net[0]) {
+		snprintf(body + pos, sizeof body - pos, "%s\"network_interface\":", disk[0] ? "," : "");
+		pos = strlen(body);
+		ok = lp_json_string(body, sizeof body, &pos, net);
+	}
+	if (!ok || pos + 2 > sizeof body) {
+		fprintf(stderr, "choice is too long\n");
+		return LP_EXIT_CONFIG;
+	}
+	body[pos++] = '}';
+	body[pos] = '\0';
+	lp_put_json(a->http, LP_PUT_SELECTION, body, pos, &r);
+	if (r.transport_error) {
+		fprintf(stderr, "cannot reach %s: %s\n", a->opt.endpoint, r.error);
+		return LP_EXIT_RUNTIME;
+	}
+	switch (r.status) {
+	case 200:
+	case 204:
+		if (disk[0])
+			printf("Disk: %s\n", strcmp(disk, LP_OVERALL) == 0 ? "Overall (all local disks as one)" : disk);
+		if (net[0])
+			printf("Network: %s\n", strcmp(net, LP_OVERALL) == 0 ? "Overall (all physical adapters as one)"
+					       : strcmp(net, "auto") == 0 ? "Automatic (default route)" : net);
+		return LP_EXIT_OK;
+	case 401:
+		fprintf(stderr, "API key was rejected (HTTP 401)\n");
+		return LP_EXIT_AUTH;
+	case 404:
+	case 405:
+		fprintf(stderr, "this server does not take a choice from the agent yet; choose the disk and network in the dashboard\n");
+		return LP_EXIT_RUNTIME;
+	case 422:
+		fprintf(stderr, "the server refused the choice: %.200s\n", r.body_len ? r.body : "HTTP 422");
+		return LP_EXIT_CONFIG;
+	case 429:
+		fprintf(stderr, "too many changes; try again in a minute\n");
+		return LP_EXIT_RUNTIME;
+	default:
+		fprintf(stderr, "saving the choice failed: HTTP %ld\n", r.status);
+		return LP_EXIT_RUNTIME;
+	}
 }
 
 static void usage(FILE *out)
@@ -485,7 +685,13 @@ static void usage(FILE *out)
 		"Usage: %s [--config PATH] [--check] [--log-file PATH] [--verbose]\n\n"
 		"  -c, --config PATH    configuration file (default %s)\n"
 		"      --check          fetch and validate the monitor configuration, then exit\n"
-		"      --log-file PATH  write logs to PATH (rotated at 1 MiB) instead of stderr\n",
+		"      --log-file PATH  write logs to PATH (rotated at 1 MiB) instead of stderr\n"
+		"      --choose         choose which disk and network adapter to measure, on the terminal\n"
+		"        --disk VALUE       start from this disk choice (overall, or a disk)\n"
+		"        --network VALUE    start from this network choice (auto, overall, or an adapter)\n"
+		"        --choice-file PATH write the choice to PATH as disk=... and network=... lines\n"
+		"      --save-choice    save a disk and network choice for this server (with --choice-file,\n"
+		"                       --disk or --network), as if chosen in the dashboard\n",
 		LP_AGENT_NAME, lp_default_config_path());
 #ifdef _WIN32
 	fprintf(out, "      --service        run under the Windows service control manager\n");
@@ -499,6 +705,11 @@ static void usage(FILE *out)
 struct cli {
 	const char *config_path;
 	const char *log_file;
+	const char *disk;
+	const char *network;
+	const char *choice_file;
+	bool choose;
+	bool save_choice;
 	bool check_only;
 	bool verbose;
 	bool service;
@@ -542,6 +753,10 @@ static int agent_main(void *arg)
 		rc = check(&a);
 		goto out;
 	}
+	if (cli->save_choice) {
+		rc = save_choice(&a, cli->choice_file, cli->disk, cli->network);
+		goto out;
+	}
 
 	rc = lp_state_open(&a.state, a.opt.state_dir, a.opt.monitor_id, a.opt.endpoint, err, sizeof err);
 	if (rc != LP_STATE_OK) {
@@ -577,6 +792,11 @@ int main(int argc, char **argv)
 	static const struct option longopts[] = {
 		{"config", required_argument, NULL, 'c'},
 		{"check", no_argument, NULL, 'k'},
+		{"choose", no_argument, NULL, 'p'},
+		{"disk", required_argument, NULL, 'd'},
+		{"network", required_argument, NULL, 'n'},
+		{"choice-file", required_argument, NULL, 'f'},
+		{"save-choice", no_argument, NULL, 'S'},
 		{"log-file", required_argument, NULL, 'l'},
 		{"service", no_argument, NULL, 's'},
 		{"verbose", no_argument, NULL, 'v'},
@@ -594,6 +814,21 @@ int main(int argc, char **argv)
 			break;
 		case 'k':
 			cli.check_only = true;
+			break;
+		case 'p':
+			cli.choose = true;
+			break;
+		case 'd':
+			cli.disk = optarg;
+			break;
+		case 'n':
+			cli.network = optarg;
+			break;
+		case 'f':
+			cli.choice_file = optarg;
+			break;
+		case 'S':
+			cli.save_choice = true;
 			break;
 		case 'l':
 			cli.log_file = optarg;
@@ -615,9 +850,22 @@ int main(int argc, char **argv)
 			return LP_EXIT_CONFIG;
 		}
 	}
-	if (optind != argc || (cli.service && cli.check_only)) {
+	if (optind != argc || (cli.service && cli.check_only) || (cli.choose && (cli.service || cli.check_only || cli.save_choice)) ||
+	    (cli.save_choice && (cli.service || cli.check_only || !(cli.disk || cli.network || cli.choice_file))) ||
+	    (!cli.choose && !cli.save_choice && (cli.disk || cli.network || cli.choice_file))) {
 		usage(stderr);
 		return LP_EXIT_CONFIG;
+	}
+	/* Needs no configuration or key: the installer runs it before asking for the key. */
+	if (cli.choose) {
+		/* A choice file that already holds a choice is where the list starts: on an
+		 * upgrade the installer writes the current one there, as no argument it passes
+		 * on Windows can carry a quoted path ending in a backslash. */
+		static char cur_disk[LP_DISK_PATH_SIZE], cur_net[LP_IFNAME_SIZE];
+		if (cli.choice_file && !cli.disk && !cli.network &&
+		    read_choice(cli.choice_file, cur_disk, sizeof cur_disk, cur_net, sizeof cur_net) == 0)
+			return lp_choose_main(cur_disk[0] ? cur_disk : NULL, cur_net[0] ? cur_net : NULL, cli.choice_file);
+		return lp_choose_main(cli.disk, cli.network, cli.choice_file);
 	}
 	if (cli.service)
 		return lp_service_run(agent_main, &cli);

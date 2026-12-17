@@ -1,4 +1,4 @@
-VERSION ?= 1.1.4
+VERSION ?= 1.2.0
 PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 
@@ -13,12 +13,13 @@ LDFLAGS += $(ARCHFLAGS)
 HARDEN = -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
 SANITIZE = -fsanitize=address,undefined -fno-omit-frame-pointer
 
-CORE = src/config.c src/log.c src/metrics.c src/options.c src/policy.c src/procfs.c src/protocol.c src/rules.c src/state.c src/util.c
-AGENT = src/collector.c src/main.c
+CORE = src/config.c src/log.c src/metrics.c src/options.c src/picker.c src/policy.c src/procfs.c src/protocol.c src/rules.c \
+	src/sources.c src/state.c src/util.c
+AGENT = src/choose.c src/collector.c src/main.c
 
 ifeq ($(TARGET),windows)
 EXE = .exe
-PLATFORM = src/platform_windows.c
+PLATFORM = src/platform_windows.c src/term_windows.c
 OS = src/os_windows.c src/service_windows.c src/transport_winhttp.c
 CPPFLAGS += -D_WIN32_WINNT=0x0A00 -D__USE_MINGW_ANSI_STDIO=1
 LDFLAGS += -static
@@ -27,7 +28,7 @@ HARDEN = -fstack-protector-strong
 SANITIZE =
 TEST_LIBS = -lbcrypt -ladvapi32
 else
-PLATFORM = src/platform_posix.c
+PLATFORM = src/platform_posix.c src/term_posix.c
 CURL_CFLAGS ?= $(shell curl-config --cflags 2>/dev/null)
 CURL_LIBS ?= $(shell curl-config --libs 2>/dev/null || echo -lcurl)
 CPPFLAGS += $(CURL_CFLAGS)
@@ -35,6 +36,7 @@ LDLIBS += $(CURL_LIBS) -lm
 ifeq ($(TARGET),darwin)
 OS = src/os_macos.c src/service_posix.c src/transport_curl.c
 CFLAGS += -mmacosx-version-min=11.0
+LDLIBS += -framework CoreFoundation -framework DiskArbitration -framework SystemConfiguration
 else
 OS = src/os_linux.c src/service_posix.c src/transport_curl.c
 endif

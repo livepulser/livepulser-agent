@@ -9,11 +9,15 @@ Published with each release as install.ps1. From an elevated PowerShell prompt:
   & ([scriptblock]::Create((irm https://github.com/livepulser/livepulser-agent/releases/latest/download/install.ps1))) -MonitorId <monitor-id>
 
 The bundled installer asks for the API key, so the key never appears in the command
-line or the PowerShell history. Running it again upgrades the agent.
+line or the PowerShell history. Running it again upgrades the agent. -Choose, -Disk and
+-Network go to the installer (see its help).
 #>
 param(
     [Parameter(Mandatory = $true)][string]$MonitorId,
-    [string]$Endpoint = 'https://rs.livepulser.com'
+    [string]$Endpoint = 'https://rs.livepulser.com',
+    [string]$Disk,
+    [string]$Network,
+    [switch]$Choose
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,7 +51,11 @@ try {
     # editions (Restricted). Allow scripts for this PowerShell process only; a policy set
     # by Group Policy still wins, and then the call below fails with Windows' own message.
     try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction Stop } catch { }
-    & $installer -MonitorId $MonitorId -Endpoint $Endpoint
+    $choice = @{}
+    if ($Disk) { $choice.Disk = $Disk }
+    if ($Network) { $choice.Network = $Network }
+    if ($Choose) { $choice.Choose = $true }
+    & $installer -MonitorId $MonitorId -Endpoint $Endpoint @choice
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }

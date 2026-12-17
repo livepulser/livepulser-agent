@@ -5,11 +5,16 @@
 #include <netioapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <winioctl.h>
+#include <ctype.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "collector.h"
+#include "sources.h"
 
 static PDH_HQUERY pdh_query;
 static PDH_HCOUNTER pdh_swap;
@@ -166,4 +171,137 @@ enum lp_route_result lp_os_default_interface(char name[LP_IFNAME_SIZE])
 	enum lp_route_result r = default_route(AF_INET, name);
 
 	return r == LP_ROUTE_NONE ? default_route(AF_INET6, name) : r;
+}
+
+static void to_utf8(const wchar_t *w, char *out, size_t cap)
+{
+	if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL))
+		out[0] = '\0';
+}
+
+/* USB disks and SD cards report themselves as fixed drives too. */
+static bool usb_drive(wchar_t letter)
+{
+	wchar_t dev[] = L"\\\\.\\X:";
+	STORAGE_PROPERTY_QUERY q;
+	union {
+		STORAGE_DEVICE_DESCRIPTOR d;
+		char raw[1024];
+	} buf;
+	DWORD n = 0;
+	HANDLE h;
+	bool usb = false;
+
+	dev[4] = letter;
+	h = CreateFileW(dev, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	memset(&q, 0, sizeof q);
+	q.PropertyId = StorageDeviceProperty;
+	q.QueryType = PropertyStandardQuery;
+	memset(&buf, 0, sizeof buf);
+	if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &buf, sizeof buf, &n, NULL) &&
+	    n >= offsetof(STORAGE_DEVICE_DESCRIPTOR, BusType) + sizeof buf.d.BusType)
+		usb = buf.d.BusType == BusTypeUsb || (int)buf.d.BusType == 12 /* SD */ || (int)buf.d.BusType == 13 /* MMC */;
+	CloseHandle(h);
+	return usb;
+}
+
+int lp_os_disks(struct lp_disk *out, int cap)
+{
+	wchar_t drives[256], volumes[LP_MAX_DISKS][64];
+	const char *sysdrive = getenv("SystemDrive");
+	char sys = sysdrive && sysdrive[0] && sysdrive[1] == ':' ? (char)toupper((unsigned char)sysdrive[0]) : 'C';
+	DWORD n = GetLogicalDriveStringsW(255, drives);
+	UINT old_mode;
+	int count = 0;
+
+	if (n == 0 || n > 255)
+		return -1;
+	if (cap > LP_MAX_DISKS)
+		cap = LP_MAX_DISKS;
+	/* An empty card reader must fail quietly, not show "no disk in drive" on the console. */
+	old_mode = SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+	for (const wchar_t *root = drives; *root && count < cap; root += wcslen(root) + 1) {
+		UINT type = GetDriveTypeW(root);
+		wchar_t volume[64], label[48], fs[16], dev[3] = {root[0], L':', L'\0'}, target[300];
+		ULARGE_INTEGER total, free_bytes;
+		struct lp_disk *d = &out[count];
+		bool seen = false;
+
+		if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE)
+			continue;
+		/* A subst drive is a folder of another drive: counted there already. */
+		if (QueryDosDeviceW(dev, target, 300) && wcsncmp(target, L"\\??\\", 4) == 0)
+			continue;
+		/* Fails for an empty card reader. */
+		if (!GetVolumeInformationW(root, label, 48, NULL, NULL, NULL, fs, 16) ||
+		    !GetDiskFreeSpaceExW(root, NULL, &total, &free_bytes) || total.QuadPart == 0 ||
+		    free_bytes.QuadPart > total.QuadPart)
+			continue;
+		if (!GetVolumeNameForVolumeMountPointW(root, volume, 64))
+			volume[0] = L'\0';
+		for (int i = 0; i < count; i++)
+			seen = seen || (volume[0] && wcscmp(volumes[i], volume) == 0);
+		if (seen)
+			continue;
+		memset(d, 0, sizeof *d);
+		to_utf8(root, d->path, sizeof d->path);
+		snprintf(d->name, sizeof d->name, "%c:", (char)toupper((unsigned char)d->path[0]));
+		/* The system drive is "/", the server's default, so it keeps its meaning. */
+		if (d->name[0] == sys)
+			snprintf(d->path, sizeof d->path, "/");
+		to_utf8(label, d->label, sizeof d->label);
+		to_utf8(fs, d->fstype, sizeof d->fstype);
+		for (char *c = d->fstype; *c; c++)
+			*c = (char)tolower((unsigned char)*c);
+		d->external = type == DRIVE_REMOVABLE || usb_drive(root[0]);
+		d->total = total.QuadPart;
+		d->used = total.QuadPart - free_bytes.QuadPart;
+		wcscpy(volumes[count], volume);
+		count++;
+	}
+	SetErrorMode(old_mode);
+	return count;
+}
+
+int lp_os_adapters(struct lp_adapter *out, int cap)
+{
+	char route[LP_IFNAME_SIZE] = "";
+	PMIB_IF_TABLE2 table;
+	int count = 0;
+
+	if (lp_os_default_interface(route) != LP_ROUTE_FOUND)
+		route[0] = '\0';
+	if (GetIfTable2(&table) != NO_ERROR)
+		return -1;
+	for (ULONG i = 0; i < table->NumEntries && count < cap; i++) {
+		const MIB_IF_ROW2 *r = &table->Table[i];
+		wchar_t alias[IF_MAX_STRING_SIZE + 1];
+		struct lp_adapter a;
+		bool seen = false;
+
+		if (r->InterfaceAndOperStatusFlags.FilterInterface || r->Type == IF_TYPE_SOFTWARE_LOOPBACK ||
+		    ConvertInterfaceLuidToAlias(&r->InterfaceLuid, alias, IF_MAX_STRING_SIZE + 1) != NO_ERROR)
+			continue;
+		memset(&a, 0, sizeof a);
+		to_utf8(alias, a.name, sizeof a.name);
+		if (!a.name[0])
+			continue;
+		to_utf8(r->Description, a.label, sizeof a.label);
+		a.kind = r->Type == IF_TYPE_IEEE80211	      ? LP_ADAPTER_WIFI
+			 : r->Type == IF_TYPE_ETHERNET_CSMACD ? LP_ADAPTER_ETHERNET
+							      : LP_ADAPTER_OTHER;
+		a.physical = r->InterfaceAndOperStatusFlags.HardwareInterface && a.kind != LP_ADAPTER_OTHER;
+		a.up = r->OperStatus == IfOperStatusUp;
+		if (!a.physical && strcmp(a.name, route) != 0)
+			continue;
+		for (int j = 0; j < count; j++)
+			seen = seen || strcmp(out[j].name, a.name) == 0;
+		if (!seen)
+			out[count++] = a;
+	}
+	FreeMibTable(table);
+	lp_sort_adapters(out, count);
+	return count;
 }

@@ -14,6 +14,7 @@ const char *const lp_metric_names[LP_METRIC_COUNT] = {
 	"swap_percent",
 	"network_tx_bytes_per_second",
 	"network_rx_bytes_per_second",
+	"disk_max_percent",
 };
 
 static bool get_number(const cJSON *obj, const char *key, double min, double max, double *out)
@@ -133,7 +134,10 @@ enum lp_config_result lp_config_parse(const char *json, size_t len, struct lp_co
 			snprintf(err, errlen, "settings.disk_path is not a string");
 			goto done;
 		}
-		if (item->valuestring[0] != '\0') {
+		if (strcmp(item->valuestring, LP_OVERALL) == 0) {
+			c.disk_overall = true;
+			snprintf(c.disk_path, sizeof c.disk_path, LP_OVERALL);
+		} else if (item->valuestring[0] != '\0') {
 			size_t n = strlen(item->valuestring);
 			c.disk_path_valid = n < sizeof c.disk_path && lp_valid_disk_path(item->valuestring);
 			if (c.disk_path_valid)
@@ -148,7 +152,9 @@ enum lp_config_result lp_config_parse(const char *json, size_t len, struct lp_co
 			snprintf(err, errlen, "settings.network_interface is not a string");
 			goto done;
 		}
-		if (item->valuestring[0] != '\0') {
+		if (strcmp(item->valuestring, LP_OVERALL) == 0) {
+			c.net_overall = true;
+		} else if (item->valuestring[0] != '\0' && strcmp(item->valuestring, "auto") != 0) {
 			c.interface_explicit = true;
 			c.interface_valid = lp_valid_ifname(item->valuestring);
 			if (c.interface_valid)
@@ -167,6 +173,7 @@ bool lp_config_changes_window(const struct lp_config *old, const struct lp_confi
 {
 	return old->sample_s != new->sample_s || old->active != new->active ||
 	       old->disk_path_valid != new->disk_path_valid || strcmp(old->disk_path, new->disk_path) != 0 ||
+	       old->disk_overall != new->disk_overall || old->net_overall != new->net_overall ||
 	       old->interface_explicit != new->interface_explicit || old->interface_valid != new->interface_valid ||
 	       strcmp(old->ifname, new->ifname) != 0;
 }

@@ -64,6 +64,8 @@ Windows 10 / Server 2016 or later, from an elevated PowerShell prompt:
 & ([scriptblock]::Create((irm https://github.com/livepulser/livepulser-agent/releases/latest/download/install.ps1))) -MonitorId <monitor-id>
 ```
 
+On a new installation the installer first shows a full-screen chooser for the disk and the network adapter to report, or **Overall** to count all local disks or all physical adapters as one. It works with the arrow keys, Tab, Enter and Esc, and with the mouse. The choice is saved on the server; change it later in the dashboard. To choose without it, pass `--disk VALUE` and `--network VALUE` (`-Disk`, `-Network` on Windows), for example `--disk overall --network auto`. To show it again on an upgrade, pass `--choose` (`-Choose`); it starts on the current choice.
+
 The installer asks for the API key, so it never appears in the command line or the shell history. It downloads the release for the machine and checks it against `SHA256SUMS`. It sets up the service account, configuration and key, and verifies them with `--check` before it installs or starts anything. If any step fails, an existing installation is left as it was.
 
 Run the same command again to upgrade, and press Enter at the key prompt to keep the current key. For an unattended install on Linux or macOS, pass `--api-key-file PATH` instead of typing the key.
@@ -78,8 +80,8 @@ Download the archive for your architecture from the [releases page](https://gith
 
 ```sh
 sudo apt install libcurl4 ca-certificates          # or: dnf install libcurl ca-certificates
-tar -xzf livepulser-agent-1.1.4-linux-amd64.tar.gz
-cd livepulser-agent-1.1.4-linux-amd64
+tar -xzf livepulser-agent-1.2.0-linux-amd64.tar.gz
+cd livepulser-agent-1.2.0-linux-amd64
 sudo install -m 0755 livepulser-agent /usr/local/bin/livepulser-agent
 sudo install -d -m 0750 /etc/livepulser-agent
 sudo install -m 0640 agent.conf.example /etc/livepulser-agent/agent.conf
@@ -147,7 +149,7 @@ Every release lists the SHA-256 of each file in `SHA256SUMS`, which the install 
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-gh attestation verify livepulser-agent-1.1.4-linux-amd64.tar.gz --repo livepulser/livepulser-agent
+gh attestation verify livepulser-agent-1.2.0-linux-amd64.tar.gz --repo livepulser/livepulser-agent
 ```
 
 ## Configuration
@@ -175,9 +177,11 @@ Command line:
 
 ```
 livepulser-agent [--config PATH] [--check] [--log-file PATH] [--verbose]
+livepulser-agent --choose [--disk VALUE] [--network VALUE] [--choice-file PATH]
+livepulser-agent [--config PATH] --save-choice [--choice-file PATH] [--disk VALUE] [--network VALUE]
 ```
 
-`--service` is used only by the Windows service manager.
+`--choose` shows the disk and network chooser and needs no configuration; `--choice-file` writes the result as `disk=` and `network=` lines, and when the file already holds a choice and neither `--disk` nor `--network` is given, the chooser starts there. `--save-choice` saves a choice for the configured monitor, as if made in the dashboard. `--service` is used only by the Windows service manager.
 
 | Exit code | Meaning |
 | --- | --- |

@@ -44,13 +44,18 @@ class Api:
         self.last_interval = 0.0
         self.retired = set()
         self.events = []
+        self.disk_path = "/"
+        self.network = IFACE
+        self.extra_thresholds = {}
+        self.inventory_status = 204
+        self.selection_status = 204
 
     def config(self):
         body = json.dumps({
             "schema_version": self.schema, "config_version": self.version,
             "report_interval_seconds": self.interval, "sample_seconds": SAMPLE,
-            "settings": {"cpu": self.cpu_threshold, "disk_path": "/", "network_interface": IFACE},
-            "thresholds": {"cpu_percent": self.cpu_threshold},
+            "settings": {"cpu": self.cpu_threshold, "disk_path": self.disk_path, "network_interface": self.network},
+            "thresholds": dict({"cpu_percent": self.cpu_threshold}, **self.extra_thresholds),
             "rules": {"breach_seconds": 2, "recovery_seconds": 2, "recovery_margin": 0},
             "offline_after_seconds": self.interval * 3 + 30, "active": self.active,
         }).encode()
@@ -72,21 +77,26 @@ API = Api()
 
 def validate(report):
     expected = {"schema_version", "boot_id", "sequence", "config_version", "trigger", "agent", "start_ms", "samples"}
+    v3 = report.get("schema_version") == 3
+    if v3 and "disk_max_path" in report:
+        expected.add("disk_max_path")
+        path = report["disk_max_path"]
+        assert isinstance(path, str) and 0 < len(path) <= 128 and all(ord(c) >= 32 and c != "\x7f" for c in path), path
     assert set(report) == expected, report.keys()
-    assert report["schema_version"] == 2 and report["trigger"] in TRIGGERS
+    assert report["schema_version"] in (2, 3) and report["trigger"] in TRIGGERS
     assert report["agent"]["name"] == "livepulser-agent"
     samples = report["samples"]
     assert 1 <= len(samples) <= 60
     prev_end = None
     for s in samples:
-        assert len(s) == 8, s
+        assert len(s) == (9 if v3 else 8), s
         end, dur = s[0], s[1]
         assert isinstance(end, int) and isinstance(dur, int) and 1000 <= dur and end >= dur
         if prev_end is not None:
             assert end > prev_end and end - dur >= prev_end - 1000, samples
         prev_end = end
         for i, v in enumerate(s[2:]):
-            assert v is None or 0 <= v <= (100 if i < 4 else 1e12), s
+            assert v is None or 0 <= v <= (100 if i < 4 or i == 6 else 1e12), s
     last_end = (report["start_ms"] + samples[-1][0]) / 1000
     assert abs(last_end - time.time()) < 10, "sample time out of window"
 
@@ -123,6 +133,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(304, headers={"ETag": etag})
             self.record("config", 200)
             self.reply(200, body, {"ETag": etag, "Content-Type": "application/json"})
+
+    def do_PUT(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        kinds = {"/v1/resource/%s/inventory" % MONITOR: "inventory", "/v1/resource/%s/selection" % MONITOR: "selection"}
+        with API.lock:
+            kind = kinds.get(self.path)
+            if not kind:
+                return self.reply(404)
+            assert self.headers.get("Content-Type") == "application/json", self.headers
+            body = json.loads(raw)
+            if kind == "inventory":
+                assert len(raw) <= 8192, len(raw)
+                assert set(body) == {"schema_version", "default_interface", "disks", "adapters"}, body.keys()
+                assert body["schema_version"] == 1 and isinstance(body["default_interface"], str)
+                assert len(body["disks"]) <= 32 and len(body["adapters"]) <= 32
+                for d in body["disks"]:
+                    assert set(d) == {"path", "name", "fs", "label", "total", "external", "overall"}, d
+                    assert d["path"] and isinstance(d["total"], int), d
+                for a in body["adapters"]:
+                    assert set(a) == {"name", "label", "kind", "physical", "up"}, a
+                    assert a["name"] and a["name"] != "overall" and a["kind"] in ("ethernet", "wifi", "other"), a
+                status = API.inventory_status
+            else:
+                assert set(body) <= {"disk_path", "network_interface"} and body, body
+                status = API.selection_status
+            if not self.authorized():
+                status = 401
+            self.record(kind, status, body)
+            self.reply(status)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -184,6 +224,10 @@ class FakeProc(threading.Thread):
         write_atomic(os.path.join(root, "meminfo"),
                      "MemTotal: 4000000 kB\nMemAvailable: 3000000 kB\nSwapTotal: 2000000 kB\nSwapFree: 1500000 kB\n")
         write_atomic(os.path.join(root, "net", "route"), "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n")
+        if os.path.exists("/proc/self/mountinfo"):
+            os.makedirs(os.path.join(root, "self"))
+            with open("/proc/self/mountinfo") as f:
+                write_atomic(os.path.join(root, "self", "mountinfo"), f.read())
         self.write()
 
     def write(self):
@@ -338,6 +382,16 @@ def main():
         raise AssertionError("upload gaps %s\nrequests %s\nagent log:\n%s" % (gaps, statuses, agent.output()[-4000:]))
     print("ok   samples every second, uploaded in batches every two seconds")
 
+    wait_for(lambda: API.requests("inventory", 204), 10, "the disk and adapter list")
+    inventory = API.requests("inventory", 204)[0]
+    assert inventory["time"] > API.requests("config", 200)[0]["time"]
+    assert inventory["body"]["disks"] and inventory["body"]["adapters"], inventory["body"]
+    assert any(d["path"] == ("C:\\" if SYSTEM == "Windows" else "/") for d in inventory["body"]["disks"]), inventory["body"]
+    # Checked again every 5 minutes (5 s here): unchanged, so not sent again.
+    time.sleep(7)
+    assert len(API.requests("inventory")) == 1, [r["body"] for r in API.requests("inventory")]
+    print("ok   the disk and adapter list is sent once and not again while unchanged")
+
     configs = len(API.requests("config", 200))
     API.bump()
     wait_for(lambda: len(API.requests("config", 200)) > configs, 10, "a config fetch after the version header changed")
@@ -358,6 +412,30 @@ def main():
     wait_for(lambda: len([r for r in uploads("interval") if r["time"] > changed]) >= 2, 15,
              "interval uploads after the interval is restored")
     print("ok   changing only the upload interval keeps interval uploads going")
+
+    API.bump(disk_path="overall", network="overall")
+    wait_for(lambda: accepted()[-1]["body"]["config_version"] == API.version, 10, "uploads with Overall")
+    changed = time.monotonic()
+    wait_for(lambda: len([r for r in uploads("interval") if r["time"] > changed]) >= 2, 15, "Overall uploads")
+    overall = [r["body"] for r in uploads("interval") if r["time"] > changed]
+    for body in overall:
+        assert body["schema_version"] == 3, body
+        for s in body["samples"]:
+            assert s[4] is not None and s[8] is not None and s[8] >= s[4] - 0.01, s
+    assert overall[-1].get("disk_max_path"), overall[-1]
+    # A limit on the fullest disk: 0% breaches at once, then recovers when removed.
+    breaches = len(uploads("breach"))
+    API.bump(extra_thresholds={"disk_max_percent": 0})
+    wait_for(lambda: len(uploads("breach")) > breaches, 15, "a breach on the fullest disk")
+    recoveries = len(uploads("recovery"))
+    API.bump(extra_thresholds={})
+    wait_for(lambda: len(uploads("recovery")) > recoveries, 15, "a recovery after the limit is removed")
+    API.bump(disk_path="/", network=IFACE)
+    wait_for(lambda: accepted()[-1]["body"]["config_version"] == API.version, 10, "uploads after leaving Overall")
+    changed = time.monotonic()
+    wait_for(lambda: len([r for r in uploads("interval") if r["time"] > changed]) >= 1, 15, "uploads after leaving Overall")
+    assert all(r["body"]["schema_version"] == 2 for r in uploads("interval") if r["time"] > changed)
+    print("ok   Overall sends schema 3 with the fullest disk, alerts on it, and goes back to schema 2")
 
     API.bump(cpu_threshold=0)
     wait_for(lambda: uploads("breach"), 15, "an immediate breach upload")
@@ -416,6 +494,47 @@ def main():
     assert resumed["boot_id"] == boot and resumed["sequence"] > max(last_seq, 256), resumed
     assert agent.stop() == 0
     print("ok   restart keeps the session and abandons reserved sequence numbers")
+
+    with API.lock:
+        API.inventory_status = 404
+    count = len(API.requests("inventory"))
+    agent = Agent(work, conf)
+    wait_for(lambda: len(API.requests("inventory")) > count, 20, "a disk and adapter list after restart")
+    time.sleep(7)
+    assert len(API.requests("inventory")) == count + 1, "an old server's 404 waits a day, not 5 minutes"
+    assert agent.stop() == 0
+    assert "does not take the disk and adapter list yet; trying again in a day" in agent.output()
+    with API.lock:
+        API.inventory_status = 204
+    print("ok   a server without the disk and adapter list endpoint is asked again a day later")
+
+    def save(*args):
+        return subprocess.run([AGENT, "--config", conf, "--save-choice"] + list(args),
+                              capture_output=True, text=True, env=env)
+    done = save("--disk", "overall", "--network", "auto")
+    assert done.returncode == 0 and "Disk: Overall" in done.stdout and "Automatic" in done.stdout, done
+    assert API.requests("selection")[-1]["body"] == {"disk_path": "overall", "network_interface": "auto"}
+    choice = os.path.join(work, "choice")
+    write_atomic(choice, "disk=/\nnetwork=overall\n")
+    done = save("--choice-file", choice)
+    assert done.returncode == 0, done
+    assert API.requests("selection")[-1]["body"] == {"disk_path": "/", "network_interface": "overall"}
+    done = save("--choice-file", choice, "--network", IFACE)
+    assert done.returncode == 0 and API.requests("selection")[-1]["body"]["network_interface"] == IFACE, done
+    count = len(API.requests("selection"))
+    done = subprocess.run([AGENT, "--config", conf, "--save-choice"], capture_output=True, text=True, env=env)
+    assert done.returncode == 78 and len(API.requests("selection")) == count, done
+    with API.lock:
+        API.selection_status = 404
+    done = save("--disk", "overall")
+    assert done.returncode == 1 and "choose the disk and network in the dashboard" in done.stderr, done
+    with API.lock:
+        API.selection_status = 422
+    done = save("--disk", "overall")
+    assert done.returncode == 78, done
+    with API.lock:
+        API.selection_status = 204
+    print("ok   --save-choice sends the installer's choice and reports refusals")
 
     other_state = os.path.join(work, "state-other")
     os.mkdir(other_state, 0o700)

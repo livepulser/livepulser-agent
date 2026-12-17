@@ -18,11 +18,13 @@
 #include "config.h"
 #include "metrics.h"
 #include "options.h"
+#include "picker.h"
 #include "platform.h"
 #include "policy.h"
 #include "procfs.h"
 #include "protocol.h"
 #include "rules.h"
+#include "sources.h"
 #include "state.h"
 
 #ifdef _WIN32
@@ -267,7 +269,8 @@ static struct lp_sample sample_at(int64_t end_ms, double cpu)
 {
 	struct lp_sample s = {.end_ms = end_ms, .duration_ms = 10000};
 
-	for (int i = 0; i < LP_M_COUNT; i++) {
+	/* Everything but the fullest-disk column, which only Overall measures. */
+	for (int i = 0; i < LP_M_DISK_MAX; i++) {
 		s.metrics.ok[i] = true;
 		s.metrics.value[i] = 10;
 	}
@@ -563,6 +566,425 @@ static void test_policy(void)
 
 }
 
+static void test_mounts(void)
+{
+	static struct lp_mount m[32];
+	char key[80], text[32];
+	FILE *f = fixture("mountinfo");
+	int n = lp_parse_mountinfo(f, m, 32);
+
+	fclose(f);
+	/* sysfs, proc, tmpfs, squashfs, nfs4 and fuse.sshfs are not local disks. */
+	CHECK(n == 12);
+	CHECK(strcmp(m[0].path, "/") == 0 && strcmp(m[0].fstype, "ext4") == 0 && m[0].major == 8 && m[0].minor == 2);
+	CHECK(!m[0].readonly && !m[0].bind);
+	CHECK(strcmp(m[1].path, "/boot/efi") == 0 && strcmp(m[1].fstype, "vfat") == 0);
+	CHECK(strcmp(m[2].path, "/data") == 0 && strcmp(m[2].source, "/dev/sdb1") == 0);
+	/* A bind mount of a directory shares the disk of "/". */
+	CHECK(strcmp(m[3].path, "/var/lib/docker") == 0 && m[3].bind);
+	CHECK(lp_mount_space_key(&m[0], key, sizeof key) && strcmp(key, "dev:8:2") == 0);
+	CHECK(lp_mount_space_key(&m[3], key, sizeof key) && strcmp(key, "dev:8:2") == 0);
+	/* btrfs subvolumes have their own device numbers but one device. */
+	CHECK(strcmp(m[4].path, "/home") == 0 && !m[4].bind);
+	CHECK(lp_mount_space_key(&m[4], key, sizeof key) && strcmp(key, "btrfs:/dev/nvme0n1p3") == 0);
+	CHECK(lp_mount_space_key(&m[5], key, sizeof key) && strcmp(key, "btrfs:/dev/nvme0n1p3") == 0);
+	/* ZFS datasets share their pool. */
+	CHECK(lp_mount_space_key(&m[6], key, sizeof key) && strcmp(key, "zfs:tank") == 0);
+	CHECK(lp_mount_space_key(&m[7], key, sizeof key) && strcmp(key, "zfs:tank") == 0);
+	CHECK(strcmp(m[8].path, "/mnt/my disk") == 0);
+	/* Read-only means the filesystem's own flag, not a read-only mount (systemd's ProtectSystem). */
+	CHECK(strcmp(m[9].path, "/mnt/ro") == 0 && m[9].readonly);
+	CHECK(strcmp(m[10].path, "/mnt/backup") == 0 && !m[10].readonly);
+	CHECK(strcmp(m[11].fstype, "fuseblk") == 0);
+	/* The last line stops after the source: no superblock options, so it is skipped. */
+	CHECK(n == 12 && strcmp(m[11].path, "/mnt/short") != 0);
+	CHECK(lp_local_fstype("apfs") && lp_local_fstype("zfs") && !lp_local_fstype("tmpfs") && !lp_local_fstype("nfs"));
+
+	lp_format_bytes(0, text, sizeof text);
+	CHECK(strcmp(text, "0 B") == 0);
+	lp_format_bytes(1536, text, sizeof text);
+	CHECK(strcmp(text, "1.5 KB") == 0);
+	lp_format_bytes(98ULL << 30, text, sizeof text);
+	CHECK(strcmp(text, "98 GB") == 0);
+	lp_format_bytes((uint64_t)(1.2 * (double)(1ULL << 40)), text, sizeof text);
+	CHECK(strcmp(text, "1.2 TB") == 0);
+}
+
+static struct lp_mount zfs_mount(const char *path, const char *source, bool bind)
+{
+	struct lp_mount m;
+
+	memset(&m, 0, sizeof m);
+	snprintf(m.path, sizeof m.path, "%s", path);
+	snprintf(m.fstype, sizeof m.fstype, "zfs");
+	snprintf(m.source, sizeof m.source, "%s", source);
+	m.bind = bind;
+	return m;
+}
+
+static void test_merge_mounts(void)
+{
+	const uint64_t G = 1ULL << 30;
+	/* A ZFS root as the service sees it: PrivateTmp= binds /tmp and /var/tmp from it. */
+	struct lp_mount m[6] = {
+		zfs_mount("/tmp", "rpool/ROOT/pve-1", true), zfs_mount("/", "rpool/ROOT/pve-1", false),
+		zfs_mount("/var/tmp", "rpool/ROOT/pve-1", true), zfs_mount("/rpool/data", "rpool/data", false),
+		zfs_mount("/srv", "rpool/data", true),
+	};
+	struct lp_mount_space s[6] = {
+		{true, false, 100 * G, 20 * G}, {true, false, 100 * G, 20 * G}, {true, false, 100 * G, 20 * G},
+		{true, false, 85 * G, 5 * G},   {true, false, 85 * G, 5 * G},
+	};
+	struct lp_disk d[4];
+	int n;
+
+	memset(&m[5], 0, sizeof m[5]);
+	snprintf(m[5].path, sizeof m[5].path, "/data");
+	snprintf(m[5].fstype, sizeof m[5].fstype, "ext4");
+	m[5].major = 8;
+	m[5].minor = 17;
+	s[5] = (struct lp_mount_space){true, true, 100 * G, 10 * G};
+	n = lp_merge_mounts(m, s, 6, d, 4);
+	CHECK(n == 2);
+	/* Each dataset once: 20 + 5 used, and the pool's 80 free. */
+	CHECK(strcmp(d[0].path, "/") == 0 && strcmp(d[0].name, "/") == 0);
+	CHECK(d[0].used == 25 * G && d[0].total == 105 * G);
+	CHECK(strcmp(d[1].path, "/data") == 0 && d[1].external && d[1].used == 10 * G);
+	/* A mount left out (read-only, statvfs failed) never counts. */
+	s[3].measured = false;
+	n = lp_merge_mounts(m, s, 6, d, 4);
+	CHECK(n == 2 && d[0].used == 25 * G);
+	s[4].measured = false;
+	n = lp_merge_mounts(m, s, 6, d, 4);
+	CHECK(n == 2 && d[0].used == 20 * G && d[0].total == 100 * G);
+	/* Room for one disk: the first key wins, the rest are left out. */
+	CHECK(lp_merge_mounts(m, s, 6, d, 1) == 1 && strcmp(d[0].path, "/") == 0);
+}
+
+static enum lp_pick_key decode(const char *in, bool final, size_t *used, struct lp_pick_event *ev)
+{
+	*used = lp_pick_decode(in, strlen(in), final, ev);
+	return ev->key;
+}
+
+static void feed(struct lp_picker *p, enum lp_pick_key key)
+{
+	struct lp_pick_event ev = {key, 0, 0};
+	lp_pick_feed(p, &ev);
+}
+
+static int row_of(const struct lp_picker *p, int target)
+{
+	for (int r = 0; r < LP_PICK_ROWS; r++) {
+		if (p->row_target[r] == target)
+			return r;
+	}
+	return -1;
+}
+
+static void test_picker(void)
+{
+	static struct lp_picker p;
+	static char frame[64 * 1024];
+	struct lp_pick_event ev;
+	size_t used, len;
+
+	CHECK(decode("\x1b[A", false, &used, &ev) == LP_KEY_UP && used == 3);
+	CHECK(decode("\x1bOB", false, &used, &ev) == LP_KEY_DOWN && used == 3);
+	CHECK(decode("\x1b[Z", false, &used, &ev) == LP_KEY_BACKTAB);
+	CHECK(decode("\x1b[1~", false, &used, &ev) == LP_KEY_HOME && used == 4);
+	CHECK(decode("\x1b[4~", false, &used, &ev) == LP_KEY_END);
+	CHECK(decode("\x1b", false, &used, &ev) == LP_KEY_NONE && used == 0);
+	CHECK(decode("\x1b", true, &used, &ev) == LP_KEY_ESC && used == 1);
+	CHECK(decode("\x1b[<0;5", false, &used, &ev) == LP_KEY_NONE && used == 0);
+	CHECK(decode("\x1b[<0;5;7M", false, &used, &ev) == LP_KEY_CLICK && used == 9 && ev.x == 4 && ev.y == 6);
+	CHECK(decode("\x1b[<0;5;7m", false, &used, &ev) == LP_KEY_NONE && used == 9); /* release */
+	CHECK(decode("\x1b[<32;5;7M", false, &used, &ev) == LP_KEY_NONE);              /* drag */
+	CHECK(decode("\x1b[<2;5;7M", false, &used, &ev) == LP_KEY_NONE);               /* right button */
+	/* X10 mouse (no SGR): all six bytes are one event, never Space, q or j. */
+	CHECK(decode("\x1b[M Q%", false, &used, &ev) == LP_KEY_CLICK && used == 6 && ev.x == 48 && ev.y == 4);
+	CHECK(decode("\x1b[M#Q%", false, &used, &ev) == LP_KEY_NONE && used == 6); /* release */
+	CHECK(decode("\x1b[Ma!!", false, &used, &ev) == LP_KEY_WHEEL_DOWN && used == 6);
+	CHECK(decode("\x1b[M q", false, &used, &ev) == LP_KEY_NONE && used == 0); /* wait for the rest */
+	CHECK(decode("\x1b[M q", true, &used, &ev) == LP_KEY_NONE && used == 5);
+	CHECK(decode("\x1b[<64;1;1M", false, &used, &ev) == LP_KEY_WHEEL_UP);
+	CHECK(decode("\x1b[<65;1;1M", false, &used, &ev) == LP_KEY_WHEEL_DOWN);
+	CHECK(decode("\r", false, &used, &ev) == LP_KEY_ENTER && used == 1);
+	CHECK(decode("\t", false, &used, &ev) == LP_KEY_TAB);
+	CHECK(decode(" ", false, &used, &ev) == LP_KEY_SPACE);
+	CHECK(decode("\x03", false, &used, &ev) == LP_KEY_INTERRUPT);
+	CHECK(decode("q", false, &used, &ev) == LP_KEY_ESC);
+	CHECK(decode("x", false, &used, &ev) == LP_KEY_NONE && used == 1);
+
+	memset(&p, 0, sizeof p);
+	snprintf(p.title, sizeof p.title, "Title");
+	p.ngroups = 2;
+	snprintf(p.groups[0].title, sizeof p.groups[0].title, "Disk");
+	p.groups[0].count = 3;
+	p.groups[0].selected = 1;
+	snprintf(p.groups[1].title, sizeof p.groups[1].title, "Network");
+	p.groups[1].count = 2;
+	for (int i = 0; i < 3; i++)
+		snprintf(p.groups[0].items[i].name, sizeof p.groups[0].items[i].name, "disk%d", i);
+	for (int i = 0; i < 2; i++)
+		snprintf(p.groups[1].items[i].name, sizeof p.groups[1].items[i].name, "net%d", i);
+	p.rows = 24;
+	p.cols = 80;
+	p.utf8 = true;
+	lp_pick_init(&p);
+	CHECK(p.state == LP_PICK_RUNNING && p.focus == 1); /* the chosen item of the first group */
+
+	feed(&p, LP_KEY_DOWN);
+	feed(&p, LP_KEY_SPACE);
+	CHECK(p.groups[0].selected == 2 && p.focus == 2);
+	feed(&p, LP_KEY_ENTER); /* chooses and moves to the next group */
+	CHECK(p.groups[0].selected == 2 && p.focus == 3);
+	feed(&p, LP_KEY_TAB); /* to Continue */
+	CHECK(p.focus == 5);
+	feed(&p, LP_KEY_RIGHT); /* to Cancel */
+	CHECK(p.focus == 6);
+	feed(&p, LP_KEY_BACKTAB);
+	CHECK(p.focus == 5);
+	feed(&p, LP_KEY_BACKTAB);
+	CHECK(p.focus == 3);
+	feed(&p, LP_KEY_HOME);
+	CHECK(p.focus == 0);
+	feed(&p, LP_KEY_UP);
+	CHECK(p.focus == 0);
+
+	len = lp_pick_render(&p, frame, sizeof frame);
+	CHECK(len > 0 && len < sizeof frame && strstr(frame, "Title") && strstr(frame, "disk2"));
+	CHECK(!strstr(frame, "\xe2\x80\x94")); /* no em dash on screen */
+	/* A click chooses the item on that row; one on the buttons row acts on the button under it. */
+	ev = (struct lp_pick_event){LP_KEY_CLICK, 5, row_of(&p, 4)};
+	CHECK(ev.y > 0);
+	lp_pick_feed(&p, &ev);
+	CHECK(p.groups[1].selected == 1 && p.focus == 4 && p.state == LP_PICK_RUNNING);
+	ev = (struct lp_pick_event){LP_KEY_CLICK, 0, 1}; /* the subtitle row: nothing */
+	lp_pick_feed(&p, &ev);
+	CHECK(p.focus == 4 && p.state == LP_PICK_RUNNING);
+	ev = (struct lp_pick_event){LP_KEY_CLICK, p.button_x[0][0], row_of(&p, -2)};
+	lp_pick_feed(&p, &ev);
+	CHECK(p.state == LP_PICK_DONE);
+
+	lp_pick_init(&p);
+	feed(&p, LP_KEY_ESC);
+	CHECK(p.state == LP_PICK_CANCELLED);
+	lp_pick_init(&p);
+	feed(&p, LP_KEY_INTERRUPT);
+	CHECK(p.state == LP_PICK_INTERRUPTED);
+
+	/* A window too short for everything scrolls to keep the focus in view. */
+	lp_pick_init(&p);
+	p.rows = 7;
+	feed(&p, LP_KEY_END);
+	lp_pick_render(&p, frame, sizeof frame);
+	CHECK(row_of(&p, 4) >= 0 && row_of(&p, 0) < 0);
+	p.rows = 3;
+	len = lp_pick_render(&p, frame, sizeof frame);
+	CHECK(strstr(frame, "larger") != NULL);
+}
+
+static struct lp_disk disk(const char *path, const char *name, uint64_t total, uint64_t used, bool external)
+{
+	struct lp_disk d;
+
+	memset(&d, 0, sizeof d);
+	snprintf(d.path, sizeof d.path, "%s", path);
+	snprintf(d.name, sizeof d.name, "%s", name);
+	snprintf(d.fstype, sizeof d.fstype, "ext4");
+	d.total = total;
+	d.used = used;
+	d.external = external;
+	return d;
+}
+
+#define CFG2(settings, thresholds) "{\"schema_version\":2,\"config_version\":5,\"report_interval_seconds\":60,\"sample_seconds\":10," \
+	"\"settings\":" settings ",\"thresholds\":" thresholds ",\"rules\":{\"breach_seconds\":30,\"recovery_seconds\":60,\"recovery_margin\":0}," \
+	"\"active\":true}"
+
+static void test_overall(void)
+{
+	struct lp_disk d[5];
+	struct lp_adapter ad[3];
+	struct lp_sample samples[2];
+	struct lp_report r = {.boot_id = "9d1c5aef-19be-4801-bb24-ac611f4c0d6d", .sequence = 7, .config_version = 3,
+			      .trigger = "interval", .arch = "x86_64", .samples = samples, .count = 2};
+	static struct lp_disk many[LP_MAX_DISKS];
+	static char buf[LP_INVENTORY_MAX_BYTES + 1];
+	struct lp_config c;
+	double pct = 0, max = 0;
+	size_t len;
+	int at = -1;
+	cJSON *doc, *list, *item;
+
+	/* Text the server accepts. */
+	CHECK(lp_clean_text("/mnt/my disk", 64));
+	CHECK(lp_clean_text("Wi-Fi 2 \xc3\xa9\xe6\x97\xa5\xf0\x9f\x92\xbe", 64));
+	CHECK(!lp_clean_text("a\tb", 64));
+	CHECK(!lp_clean_text("a\x1b[31m", 64));
+	CHECK(!lp_clean_text("\xc3", 64));
+	CHECK(!lp_clean_text("\xc0\xaf", 64));      /* overlong '/' */
+	CHECK(!lp_clean_text("\xed\xa0\x80", 64));  /* surrogate */
+	CHECK(!lp_clean_text("\xe2\x80\xa8", 64));  /* U+2028 */
+	CHECK(!lp_clean_text("\xc2\x85", 64));      /* C1 control */
+	CHECK(!lp_clean_text("abcd", 3));
+
+	/* Overall: local disks summed, USB left out unless it is the system disk. */
+	d[0] = disk("/", "/", 100, 50, false);
+	d[1] = disk("/data", "/data", 300, 288, false);
+	d[2] = disk("/media/usb", "/media/usb", 1000, 999, true);
+	CHECK(lp_disks_overall(d, 3, &pct, &max, &at) == 0);
+	CLOSE_TO(pct, 100.0 * 338 / 400);
+	CLOSE_TO(max, 96);
+	CHECK(at == 1);
+	CHECK(lp_disk_in_overall(&d[0]) && !lp_disk_in_overall(&d[2]));
+	d[0].external = true; /* a Raspberry Pi booting from a USB SSD */
+	CHECK(lp_disk_in_overall(&d[0]));
+	CHECK(lp_disks_overall(d, 1, &pct, &max, &at) == 0 && at == 0);
+	CHECK(lp_disks_overall(d + 2, 1, &pct, &max, &at) == -1);
+	d[3] = disk("/empty", "/empty", 0, 0, false);
+	CHECK(lp_disks_overall(d + 3, 1, &pct, &max, &at) == -1);
+	d[0].external = false;
+
+	/* Schema 3: one more column and the fullest disk's path, escaped. */
+	samples[0] = sample_at(1791882010000LL, 20);
+	samples[1] = sample_at(1791882020000LL, 30);
+	samples[1].metrics.ok[LP_M_DISK_MAX] = true;
+	samples[1].metrics.value[LP_M_DISK_MAX] = 96.04;
+	r.disk_overall = true;
+	r.disk_max_path = "/mnt/\"odd\"\\disk";
+	CHECK(lp_report_write(&r, (char *)buf, sizeof buf, &len) == 0);
+	doc = cJSON_Parse((char *)buf);
+	CHECK(doc != NULL);
+	if (doc) {
+		CHECK(cJSON_GetObjectItem(doc, "schema_version")->valuedouble == 3);
+		CHECK(strcmp(cJSON_GetObjectItem(doc, "disk_max_path")->valuestring, "/mnt/\"odd\"\\disk") == 0);
+		list = cJSON_GetObjectItem(doc, "samples");
+		CHECK(cJSON_GetArraySize(cJSON_GetArrayItem(list, 0)) == 9);
+		CHECK(cJSON_IsNull(cJSON_GetArrayItem(cJSON_GetArrayItem(list, 0), 8)));
+		CLOSE_TO(cJSON_GetArrayItem(cJSON_GetArrayItem(list, 1), 8)->valuedouble, 96.04);
+		cJSON_Delete(doc);
+	}
+	/* A path the server would refuse is left out; the report still goes. */
+	r.disk_max_path = "/bad\npath";
+	CHECK(lp_report_write(&r, (char *)buf, sizeof buf, &len) == 0);
+	CHECK(strstr((char *)buf, "disk_max_path") == NULL && strstr((char *)buf, "\"schema_version\":3") != NULL);
+	/* Not Overall and no fullest-disk reading: schema 2, which every server accepts. */
+	r.disk_overall = false;
+	r.disk_max_path = "/data";
+	samples[1].metrics.ok[LP_M_DISK_MAX] = false;
+	CHECK(lp_report_write(&r, (char *)buf, sizeof buf, &len) == 0);
+	CHECK(strstr((char *)buf, "\"schema_version\":2") != NULL && strstr((char *)buf, "disk_max_path") == NULL);
+
+	/* Settings: overall, auto, and the fullest-disk threshold. */
+	CHECK(parse(CFG2("{\"disk_path\":\"overall\",\"network_interface\":\"overall\"}", "{\"disk_max_percent\":90}"), &c) == LP_CONFIG_OK);
+	CHECK(c.disk_overall && c.net_overall && c.disk_path_valid && !c.interface_explicit);
+	CHECK(c.has_threshold[LP_M_DISK_MAX] && c.threshold[LP_M_DISK_MAX] == 90 && !c.has_threshold[LP_M_DISK]);
+	CHECK(parse(CFG2("{\"network_interface\":\"auto\"}", "{}"), &c) == LP_CONFIG_OK);
+	CHECK(!c.net_overall && !c.interface_explicit && !c.disk_overall);
+
+	/* The fullest-disk limit is a percentage: the margin subtracts, it doesn't scale. */
+	{
+		struct lp_rules rules;
+		struct lp_sample s;
+		int64_t t = 5000000;
+		CHECK(parse(CFG2("{\"disk_path\":\"overall\"}", "{\"disk_max_percent\":90}"), &c) == LP_CONFIG_OK);
+		c.recovery_margin = 5;
+		memset(&rules, 0, sizeof rules);
+		for (int i = 0; i < 4; i++) {
+			s = sample_at(t += 10000, 10);
+			s.metrics.ok[LP_M_DISK_MAX] = true;
+			s.metrics.value[LP_M_DISK_MAX] = 95;
+			if (lp_rules_feed(&rules, &c, &s) == LP_RULE_BREACH)
+				break;
+		}
+		CHECK(rules.alerting && rules.cause[LP_M_DISK_MAX]);
+		/* 86% is below 90 but above the 85% recovery level: still alerting. */
+		for (int i = 0; i < 8; i++) {
+			s = sample_at(t += 10000, 10);
+			s.metrics.ok[LP_M_DISK_MAX] = true;
+			s.metrics.value[LP_M_DISK_MAX] = 86;
+			CHECK(lp_rules_feed(&rules, &c, &s) == LP_RULE_NONE);
+		}
+	}
+
+	/* Inventory JSON. */
+	d[3] = disk("/mnt/bad", "/mnt/bad", 10, 1, false);
+	snprintf(d[3].label, sizeof d[3].label, "bad\x1b");
+	d[4] = disk("D:\\", "D:", 2000, 10, true);
+	memset(ad, 0, sizeof ad);
+	snprintf(ad[0].name, sizeof ad[0].name, "eth0");
+	ad[0].kind = LP_ADAPTER_ETHERNET;
+	ad[0].physical = ad[0].up = true;
+	snprintf(ad[1].name, sizeof ad[1].name, "overall");
+	snprintf(ad[2].name, sizeof ad[2].name, "Wi-Fi 2");
+	snprintf(ad[2].label, sizeof ad[2].label, "Intel \"AX201\"");
+	ad[2].kind = LP_ADAPTER_WIFI;
+	ad[2].physical = true;
+	CHECK(lp_inventory_write(d, 5, ad, 3, "eth0", (char *)buf, sizeof buf, &len) == 0);
+	CHECK(len == strlen((char *)buf));
+	doc = cJSON_Parse((char *)buf);
+	CHECK(doc != NULL);
+	if (doc) {
+		CHECK(cJSON_GetObjectItem(doc, "schema_version")->valuedouble == 1);
+		CHECK(strcmp(cJSON_GetObjectItem(doc, "default_interface")->valuestring, "eth0") == 0);
+		list = cJSON_GetObjectItem(doc, "disks");
+		CHECK(cJSON_GetArraySize(list) == 4); /* the bad label is left out */
+		item = cJSON_GetArrayItem(list, 3);
+		CHECK(strcmp(cJSON_GetObjectItem(item, "path")->valuestring, "D:\\") == 0);
+		CHECK(cJSON_IsTrue(cJSON_GetObjectItem(item, "external")) && cJSON_IsFalse(cJSON_GetObjectItem(item, "overall")));
+		CHECK(cJSON_GetObjectItem(cJSON_GetArrayItem(list, 1), "total")->valuedouble == 300);
+		list = cJSON_GetObjectItem(doc, "adapters");
+		CHECK(cJSON_GetArraySize(list) == 2); /* an adapter named overall is left out */
+		item = cJSON_GetArrayItem(list, 1);
+		CHECK(strcmp(cJSON_GetObjectItem(item, "kind")->valuestring, "wifi") == 0);
+		CHECK(strcmp(cJSON_GetObjectItem(item, "label")->valuestring, "Intel \"AX201\"") == 0);
+		cJSON_Delete(doc);
+	}
+	/* Too many long paths: it stops in time and stays valid JSON. */
+	for (int i = 0; i < LP_MAX_DISKS; i++) {
+		char path[LP_DISK_PATH_SIZE];
+		memset(path, 'x', 250);
+		path[0] = '/';
+		snprintf(path + 250, sizeof path - 250, "%02d", i);
+		many[i] = disk(path, path, 1, 1, false);
+	}
+	CHECK(lp_inventory_write(many, LP_MAX_DISKS, ad, 3, "", (char *)buf, sizeof buf, &len) == 0);
+	CHECK(len <= LP_INVENTORY_MAX_BYTES);
+	doc = cJSON_Parse((char *)buf);
+	CHECK(doc != NULL);
+	if (doc) {
+		int n = cJSON_GetArraySize(cJSON_GetObjectItem(doc, "disks"));
+		CHECK(n > 5 && n < LP_MAX_DISKS);
+		CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(doc, "adapters")) == 2);
+		cJSON_Delete(doc);
+	}
+	/* Whatever length the disks end at, the adapter list still fits (it used to fail
+	 * whole when the last disk ended just short of the limit). */
+	for (int extra = 0; extra < 64; extra++) {
+		bool ok = true;
+		for (int i = 0; i < LP_MAX_DISKS; i++) {
+			char path[LP_DISK_PATH_SIZE];
+			memset(path, 'y', 180 + extra);
+			path[0] = '/';
+			snprintf(path + 180 + extra, sizeof path - 180 - extra, "%02d", i);
+			many[i] = disk(path, path, 1, 1, false);
+		}
+		ok = lp_inventory_write(many, LP_MAX_DISKS, ad, 3, "", (char *)buf, sizeof buf, &len) == 0;
+		doc = ok ? cJSON_Parse((char *)buf) : NULL;
+		ok = ok && doc && cJSON_GetArraySize(cJSON_GetObjectItem(doc, "adapters")) == 2;
+		cJSON_Delete(doc);
+		CHECK(ok);
+	}
+	/* An adapter named auto would read as Automatic: left out like overall. */
+	snprintf(ad[1].name, sizeof ad[1].name, "auto");
+	CHECK(lp_adapter_name_reserved("auto") && lp_adapter_name_reserved("overall") && !lp_adapter_name_reserved("eth0"));
+	CHECK(lp_inventory_write(d, 5, ad, 3, "eth0", (char *)buf, sizeof buf, &len) == 0);
+	CHECK(strstr((char *)buf, "\"auto\"") == NULL && strstr((char *)buf, "\"Wi-Fi 2\"") != NULL);
+	CHECK(lp_inventory_write(d, 3, ad, 3, "", (char *)buf, 100, &len) == -1);
+}
+
 int main(void)
 {
 #ifdef _WIN32
@@ -593,6 +1015,10 @@ int main(void)
 	test_api_key(dir);
 	test_state(dir);
 	test_policy();
+	test_mounts();
+	test_merge_mounts();
+	test_overall();
+	test_picker();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

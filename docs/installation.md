@@ -91,7 +91,7 @@ The agent runs in the foreground. Under any supervisor:
 
 ## Upgrading
 
-Run the [quick install](../README.md#quick-install) command again. It keeps the configuration, and pressing Enter at the key prompt keeps the current key. The new binary is checked with `--check` before it replaces the old one.
+Run the [quick install](../README.md#quick-install) command again. It keeps the configuration, and pressing Enter at the key prompt keeps the current key. An upgrade does not show the disk and network chooser unless you pass `--choose` (`-Choose` on Windows). The new binary is checked with `--check` before it replaces the old one.
 
 For a manual or source install:
 

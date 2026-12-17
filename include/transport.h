@@ -27,6 +27,14 @@ struct lp_transport *lp_transport_new(const struct lp_options *o, const char *ap
 void lp_transport_set_key(struct lp_transport *t, const char *api_key);
 int lp_fetch_config(struct lp_transport *t, const char *etag, struct lp_response *r);
 int lp_send_report(struct lp_transport *t, const char *body, size_t len, struct lp_response *r);
+
+enum lp_put_target {
+	LP_PUT_INVENTORY, /* the disks and adapters this server has */
+	LP_PUT_SELECTION, /* the disk and adapter chosen in the installer */
+};
+
+/* PUT a JSON body to /v1/resource/<id>/inventory or /selection. */
+int lp_put_json(struct lp_transport *t, enum lp_put_target target, const char *body, size_t len, struct lp_response *r);
 void lp_transport_free(struct lp_transport *t);
 
 #endif

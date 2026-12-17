@@ -5,6 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-17
+
+### Added
+
+- Choose the disk and network adapter to report. A new installation with a terminal first shows a full-screen chooser (keyboard and mouse) before the key prompt; `--disk` and `--network` (`-Disk`, `-Network` on Windows) choose without it, and `--choose` shows it on an upgrade, starting on the current choice. The choice is saved on the server, where the dashboard can change it. Esc cancels the installation with nothing changed.
+- **Overall** disk: all local disks as one (total and used space summed, each filesystem counted once). USB and removable disks are left out unless the system runs from one. The alert still fires when any single disk passes the limit: reports carry the fullest disk's usage (`disk_max_percent`) and name (`disk_max_path`) in telemetry schema 3.
+- **Overall** network: the traffic of every physical adapter summed (loopback, Docker, bridges, VPN and other virtual adapters are left out).
+- The agent sends the list of its disks and adapters (`PUT /v1/resource/{id}/inventory`) when it starts, when the list changes (checked every 5 minutes) and once a day, so the dashboard can offer the same choice. A server without this endpoint is asked again a day later.
+- `livepulser-agent --choose` shows the chooser on its own, and `--save-choice` saves a choice for the configured monitor.
+
+### Compatibility
+
+- Without Overall the agent still sends telemetry schema 2, so it works with servers that do not know schema 3.
+
 ## [1.1.4] - 2026-12-07
 
 ### Fixed
@@ -68,7 +82,8 @@ First public release.
 - Release archives for Linux (amd64, arm64), macOS (universal) and Windows (amd64), with a `SHA256SUMS` file.
 - Unit tests with procfs fixtures, and an integration test against a local fake API, run under AddressSanitizer and UndefinedBehaviorSanitizer where available. CI covers Linux (amd64, arm64), macOS (arm64, x86_64) and Windows.
 
-[Unreleased]: https://github.com/livepulser/livepulser-agent/compare/v1.1.4...HEAD
+[Unreleased]: https://github.com/livepulser/livepulser-agent/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.2.0
 [1.1.4]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.4
 [1.1.3]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.3
 [1.1.2]: https://github.com/livepulser/livepulser-agent/releases/tag/v1.1.2

@@ -1,17 +1,25 @@
+#include <CoreFoundation/CoreFoundation.h>
+#include <DiskArbitration/DiskArbitration.h>
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <net/if.h>
 #include <net/if_dl.h>
+#include <net/if_media.h>
 #include <net/route.h>
 #include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/sockio.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #include "collector.h"
 #include "platform.h"
+#include "sources.h"
 
 
 
@@ -180,4 +188,190 @@ enum lp_route_result lp_os_default_interface(char name[LP_IFNAME_SIZE])
 	enum lp_route_result r = default_route(AF_INET, name);
 
 	return r == LP_ROUTE_NONE ? default_route(AF_INET6, name) : r;
+}
+
+static void cf_text(CFTypeRef v, char *out, size_t cap)
+{
+	out[0] = '\0';
+	if (v && CFGetTypeID(v) == CFStringGetTypeID() &&
+	    !CFStringGetCString((CFStringRef)v, out, (CFIndex)cap, kCFStringEncodingUTF8))
+		out[0] = '\0';
+}
+
+static bool cf_true(CFDictionaryRef d, CFStringRef key)
+{
+	CFTypeRef v = CFDictionaryGetValue(d, key);
+
+	return v && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+}
+
+struct volume_info {
+	bool known;
+	bool external;
+	bool image;
+	char whole[32]; /* the disk, or the APFS container, whose space the volume shares */
+	char label[48];
+};
+
+static void volume_info(DASessionRef session, const char *bsd, struct volume_info *info)
+{
+	DADiskRef disk, whole;
+	CFDictionaryRef desc;
+
+	memset(info, 0, sizeof *info);
+	snprintf(info->whole, sizeof info->whole, "%s", bsd);
+	if (!session || !(disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd)))
+		return;
+	if ((desc = DADiskCopyDescription(disk))) {
+		char protocol[32];
+		info->known = true;
+		info->external = !cf_true(desc, kDADiskDescriptionDeviceInternalKey) ||
+				 cf_true(desc, kDADiskDescriptionMediaRemovableKey);
+		cf_text(CFDictionaryGetValue(desc, kDADiskDescriptionDeviceProtocolKey), protocol, sizeof protocol);
+		info->image = strcmp(protocol, "Disk Image") == 0;
+		cf_text(CFDictionaryGetValue(desc, kDADiskDescriptionVolumeNameKey), info->label, sizeof info->label);
+		CFRelease(desc);
+	}
+	if ((whole = DADiskCopyWholeDisk(disk))) {
+		const char *name = DADiskGetBSDName(whole);
+		if (name)
+			snprintf(info->whole, sizeof info->whole, "%s", name);
+		CFRelease(whole);
+	}
+	CFRelease(disk);
+}
+
+/* Which mount names a disk best: "/" first, then a volume people browse, then the rest. */
+static int mount_rank(const struct statfs *m)
+{
+	if (strcmp(m->f_mntonname, "/") == 0)
+		return 0;
+	return (m->f_flags & (MNT_DONTBROWSE | MNT_RDONLY)) ? 2 : 1;
+}
+
+int lp_os_disks(struct lp_disk *out, int cap)
+{
+	char keys[LP_MAX_DISKS][32];
+	int rank[LP_MAX_DISKS], n, count = 0, kept = 0;
+	DASessionRef session;
+	struct statfs *mnt;
+
+	n = getmntinfo(&mnt, MNT_NOWAIT);
+	if (n <= 0)
+		return -1;
+	if (cap > LP_MAX_DISKS)
+		cap = LP_MAX_DISKS;
+	session = DASessionCreate(kCFAllocatorDefault);
+	for (int i = 0; i < n; i++) {
+		const struct statfs *m = &mnt[i];
+		struct volume_info info;
+		const char *key;
+		int r = mount_rank(m), at;
+
+		if (!(m->f_flags & MNT_LOCAL) || !lp_local_fstype(m->f_fstypename) ||
+		    strncmp(m->f_mntfromname, "/dev/", 5) != 0 || m->f_blocks == 0 || m->f_bfree > m->f_blocks)
+			continue;
+		volume_info(session, m->f_mntfromname + 5, &info);
+		if (info.image)
+			continue;
+		/* APFS volumes share their container's space, so they are one disk. Other
+		 * partitions (HFS+, exFAT, FAT) each have their own, even on one physical disk. */
+		key = strcmp(m->f_fstypename, "apfs") == 0 ? info.whole : m->f_mntfromname + 5;
+		for (at = 0; at < count && strcmp(keys[at], key) != 0; at++)
+			;
+		if (at == count) {
+			if (count == cap)
+				continue;
+			memset(&out[at], 0, sizeof out[at]);
+			snprintf(keys[at], sizeof keys[at], "%s", key);
+			rank[at] = 3;
+			count++;
+		}
+		/* The volumes of one APFS container all report the container's space. */
+		if (r < rank[at] || (r == rank[at] && strlen(m->f_mntonname) < strlen(out[at].path))) {
+			rank[at] = r;
+			snprintf(out[at].path, sizeof out[at].path, "%s", m->f_mntonname);
+			snprintf(out[at].name, sizeof out[at].name, "%s", m->f_mntonname);
+			snprintf(out[at].fstype, sizeof out[at].fstype, "%s", m->f_fstypename);
+			snprintf(out[at].label, sizeof out[at].label, "%s", info.label);
+			out[at].external = info.known && info.external;
+			out[at].total = (uint64_t)m->f_blocks * m->f_bsize;
+			out[at].used = (uint64_t)(m->f_blocks - m->f_bfree) * m->f_bsize;
+		}
+	}
+	if (session)
+		CFRelease(session);
+	/* Containers holding only system volumes (Preboot, VM, xarts) are not disks people choose. */
+	for (int i = 0; i < count; i++) {
+		if (rank[i] < 2)
+			out[kept++] = out[i];
+	}
+	return kept;
+}
+
+static bool link_active(const char *name)
+{
+	struct ifmediareq ifmr;
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+	bool up = false;
+
+	if (s < 0)
+		return false;
+	memset(&ifmr, 0, sizeof ifmr);
+	snprintf(ifmr.ifm_name, sizeof ifmr.ifm_name, "%s", name);
+	if (ioctl(s, SIOCGIFMEDIA, &ifmr) == 0)
+		up = (ifmr.ifm_status & IFM_AVALID) && (ifmr.ifm_status & IFM_ACTIVE);
+	close(s);
+	return up;
+}
+
+int lp_os_adapters(struct lp_adapter *out, int cap)
+{
+	char route[LP_IFNAME_SIZE] = "";
+	CFArrayRef all = SCNetworkInterfaceCopyAll();
+	bool have_route = false;
+	int count = 0;
+
+	if (lp_os_default_interface(route) != LP_ROUTE_FOUND)
+		route[0] = '\0';
+	for (CFIndex i = 0; all && i < CFArrayGetCount(all) && count < cap; i++) {
+		SCNetworkInterfaceRef ifc = (SCNetworkInterfaceRef)CFArrayGetValueAtIndex(all, i);
+		CFStringRef type = SCNetworkInterfaceGetInterfaceType(ifc);
+		struct lp_adapter a;
+		bool seen = false;
+
+		memset(&a, 0, sizeof a);
+		cf_text(SCNetworkInterfaceGetBSDName(ifc), a.name, sizeof a.name);
+		if (!a.name[0] || !lp_valid_ifname(a.name))
+			continue;
+		cf_text(SCNetworkInterfaceGetLocalizedDisplayName(ifc), a.label, sizeof a.label);
+		if (type && CFEqual(type, kSCNetworkInterfaceTypeIEEE80211))
+			a.kind = LP_ADAPTER_WIFI;
+		else if (type && CFEqual(type, kSCNetworkInterfaceTypeEthernet))
+			a.kind = LP_ADAPTER_ETHERNET;
+		else
+			a.kind = LP_ADAPTER_OTHER;
+		a.physical = a.kind != LP_ADAPTER_OTHER;
+		if (!a.physical && strcmp(a.name, route) != 0)
+			continue;
+		for (int j = 0; j < count; j++)
+			seen = seen || strcmp(out[j].name, a.name) == 0;
+		if (seen)
+			continue;
+		a.up = link_active(a.name);
+		have_route = have_route || strcmp(a.name, route) == 0;
+		out[count++] = a;
+	}
+	if (all)
+		CFRelease(all);
+	/* A default route through a VPN or bridge: list it so it can be chosen. */
+	if (route[0] && !have_route && count < cap) {
+		memset(&out[count], 0, sizeof out[count]);
+		snprintf(out[count].name, sizeof out[count].name, "%s", route);
+		out[count].kind = LP_ADAPTER_OTHER;
+		out[count].up = true;
+		count++;
+	}
+	lp_sort_adapters(out, count);
+	return count;
 }

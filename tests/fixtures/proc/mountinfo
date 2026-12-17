@@ -1,0 +1,19 @@
+21 26 0:20 / /sys rw,nosuid,nodev,noexec,relatime shared:7 - sysfs sysfs rw
+22 26 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
+26 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro
+27 26 8:1 / /boot/efi rw,relatime shared:2 - vfat /dev/sda1 rw,fmask=0077,dmask=0077
+28 26 8:17 / /data rw,relatime shared:3 - xfs /dev/sdb1 rw,attr2,inode64
+29 26 0:25 / /run rw,nosuid,nodev shared:5 - tmpfs tmpfs rw,size=1638400k
+30 26 7:0 / /snap/core22/1380 ro,nodev,relatime shared:4 - squashfs /dev/loop0 ro
+31 26 8:2 /var/lib/docker /var/lib/docker rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro
+32 26 0:30 /@home /home rw,relatime shared:6 - btrfs /dev/nvme0n1p3 rw,space_cache=v2,subvol=/@home
+33 26 0:31 /@srv /srv rw,relatime shared:8 - btrfs /dev/nvme0n1p3 rw,space_cache=v2,subvol=/@srv
+34 26 0:40 / /tank rw,noatime shared:9 - zfs tank rw,xattr,noacl
+35 34 0:41 / /tank/vms rw,noatime shared:10 - zfs tank/vms rw,xattr,noacl
+36 26 0:50 / /mnt/nas rw,relatime shared:11 - nfs4 nas.lan:/export rw,vers=4.2
+37 26 8:33 / /mnt/my\040disk rw,relatime shared:12 - ext4 /dev/sdc1 rw
+38 26 8:49 / /mnt/ro rw,relatime shared:13 - ext4 /dev/sdd1 ro
+39 26 8:65 / /mnt/backup ro,relatime shared:14 - ext4 /dev/sde1 rw
+40 26 0:60 / /mnt/sshfs rw,nosuid,nodev shared:15 - fuse.sshfs host:/ rw,user_id=0
+41 26 8:81 / /mnt/ntfs rw,relatime shared:16 - fuseblk /dev/sdf1 rw,user_id=0
+42 26 8:97 / /mnt/short rw,relatime - ext4 /dev/sdg1
